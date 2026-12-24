@@ -1,0 +1,102 @@
+;;; What the compiler writes CIR with.
+(module py.build)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.string" :use [format])
+(import "native.cir" :as cir)
+(import "native.cir-maps" :as cir-maps)
+(import "native.cir-ops" :as cop)
+(import "native-backend.jit.code" :as code)
+(import "py.host" :use *)
+(import "py.runtime" :use *)
+
+;;; The functions that compiled code calls, as the maker numbers them.
+(defstruct Symbols
+  [(general (ptr (HashMap u64 u32)))       ; by their addresses, those of general.coil that were called
+   (leave u32) (unshow u32) (return-value u32) (close u32) (from-int u32) (from-float u32) (from-mixed u32) (note u32)])
+
+(defstruct Build
+  [(f (ptr cir/Func)) (maker (ptr code/Maker)) (maps (ptr cir-maps/Maps)) (symbols Symbols)
+   (version (ptr Version)) (fn (ptr Fn)) (first bool)
+   (direct bool)               ; for calls from compiled code (runtime.coil, DIRECT)
+   (frame u32) (thread u32)
+   ; Whether the code calls what may read its frame: known from the pass before this, and found by this.
+   (records bool) (recorded bool)
+   (record u32)
+   (area u32)                  ; where references are passed in, and come back,
+   (wide i64) (widest i64)     ; for how many it has room, and how many this pass found it needs
+   (wrote u32)                 ; after a call that may look: whether somebody wrote to the function's variables
+   (seen (ptr u8))])           ; of each variable the type of number it had when a loop was found hot
+
+(defn op2 [(b (ptr Build)) (o i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) o cop/T-I64 x y 0 0))
+(defn float2 [(b (ptr Build)) (o i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) o cop/T-F64 x y 0 0))
+(defn compare [(b (ptr Build)) (how i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) cop/OP-ICMP cop/T-I64 x y how 0))
+(defn float-compare [(b (ptr Build)) (how i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) cop/OP-FCMP cop/T-I64 x y how 0))
+(defn overflows [(b (ptr Build)) (o i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) o cop/T-I64 x y 64 1))
+(defn select [(b (ptr Build)) (c u32) (x u32) (y u32)] (-> u32) (cir/op3! (.f b) cop/OP-SELECT cop/T-I64 c x y 0 0))
+(defn const! [(b (ptr Build)) (n i64)] (-> u32) (cir/iconst! (.f b) n))
+(defn float-const! [(b (ptr Build)) (bits u64)] (-> u32) (cir/const! (.f b) cop/T-F64 bits 0))
+(defn address! [T] [(b (ptr Build)) (o (ptr T))] (-> u32) (const! b (p/cast i64 o)))
+(defn as-bits [(b (ptr Build)) (v u32)] (-> u32) (cir/op1! (.f b) cop/OP-BITCAST cop/T-I64 v 0 0))
+(defn as-double [(b (ptr Build)) (v u32)] (-> u32) (cir/op1! (.f b) cop/OP-BITCAST cop/T-F64 v 0 0))
+(defn to-float [(b (ptr Build)) (v u32)] (-> u32) (cir/op1! (.f b) cop/OP-SITOFP cop/T-F64 v 0 0))
+(defn block! [(b (ptr Build))] (-> u32) (cir/new-block! (.f b)))
+(defn cold! [(b (ptr Build))] (-> u32) (let [x (cir/new-block! (.f b))] (cir/mark-cold! (.f b) x) x))
+(defn at! [(b (ptr Build)) (x u32)] (-> void) (cir/set-block! (.f b) x))
+(defn br! [(b (ptr Build)) (x u32)] (-> void) (cir/br! (.f b) x))
+(defn if! [(b (ptr Build)) (c u32) (yes u32) (no u32)] (-> void) (cir/condbr! (.f b) c yes no))
+(defn none? [(v u32)] (-> bool) (= v (cir/none)))
+(defn variable [(b (ptr Build)) (type i64)] (-> u32) (cir/new-var! (.f b) type))
+(defn give! [(b (ptr Build)) (var u32) (v u32)] (-> void) (cir/def-var! (.f b) var v))
+(defn take [(b (ptr Build)) (var u32)] (-> u32) (cir/use-var! (.f b) var))
+
+;;; What is in memory, told apart: nothing written as one of these is read as another.
+(const COUNTS 1)              ; how often objects are counted,
+(const FIXED 2)               ; what never changes of an object: its type, what a number is
+(const SLOTS 3)               ; the frame's variables and stack
+(const FRAMES 4)              ; the rest of it, and the thread
+(const RECORDS 5)
+(const RANGES 6)              ; what iterators over ranges have
+(const BREAKER 7)             ; whether the host wants something
+(const CELLS 9)               ; what the cells of closures have
+(const TYPES 10)              ; what types say of themselves
+(const FIELDS 11)             ; what is in objects otherwise
+(const NOTES 12)              ; what first code keeps of what it saw
+(const AREA 8)                ; what is passed to the functions of general.coil
+(defn load! [(b (ptr Build)) (from u32) (off i64) (what i64)] (-> u32)
+  (let [v (cir/load-mem! (.f b) cop/T-I64 from off 8 false)] (cir/keeps! (.f b) v what) v))
+(defn load-half! [(b (ptr Build)) (from u32) (off i64) (what i64) (signed bool)] (-> u32)
+  (let [v (cir/load-mem! (.f b) cop/T-I64 from off 4 signed)] (cir/keeps! (.f b) v what) v))
+(defn load-float! [(b (ptr Build)) (from u32) (off i64) (what i64)] (-> u32)
+  (let [v (cir/load-mem! (.f b) cop/T-F64 from off 8 false)] (cir/keeps! (.f b) v what) v))
+(defn store-to! [(b (ptr Build)) (to u32) (off i64) (v u32) (what i64)] (-> void)
+  (cir/keeps! (.f b) (cir/store-mem! (.f b) to v off 8) what))
+(defn store-half! [(b (ptr Build)) (to u32) (off i64) (v u32) (what i64)] (-> void)
+  (cir/keeps! (.f b) (cir/store-mem! (.f b) to v off 4) what))
+
+;;; Calls `symbol` with `args`; it shows `shown` besides.
+(defn call! [(b (ptr Build)) (symbol u32) (args (slice u32)) (shown (slice u32))] (-> u32) (call-to! b symbol (cir/none) args shown))
+;;; Or, with no symbol, what is at the address `to`.
+(defn call-to! [(b (ptr Build)) (symbol u32) (to u32) (args (slice u32)) (shown (slice u32))] (-> u32)
+  (let [heap (malloc-allocator)
+        (mut all) (ArrayList::new [u32] heap)
+        (mut flags) (ArrayList::new [u32] heap)
+        (mut types) (ArrayList::new [u8] heap)]
+    (for [a args] (do (push! (mut all) a) (push! (mut flags) (: 0 u32))))
+    (for [a shown] (do (push! (mut all) a) (push! (mut flags) (cast u32 cir/AF-SHOWN))))
+    (push! (mut types) (cast u8 cop/T-I64))
+    (let [c (cir/call! (.f b) symbol to (p/cast (ptr (ArrayList u32)) (mut all)) (p/cast (ptr (ArrayList u32)) (mut flags))
+                       (p/cast (ptr (ArrayList u8)) (mut types)) false)]
+      (free! (mut all))
+      (free! (mut flags))
+      (free! (mut types))
+      c)))
+
+;;; The number of the host's function at `address`, or of one of general.coil.
+(defn symbol-at! [(b (ptr Build)) (address u64)] (-> u32)
+  (let [all (.general (.symbols b))]
+    (match (get (load all) address)
+      (Some [n] n)
+      (None [] (let [n (code/name! (.maker b) (format (malloc-allocator) "general-{}" (len (load all))) address)] (insert! all address n) n)))))

@@ -1,0 +1,452 @@
+;;; What the interpreter found at an instruction, from its inline cache, and code that does just that.
+;;;
+;;; Each function here compiles an instruction if it knows how for what was found, and says whether it
+;;; did. What it takes for granted it asks for with `need!`; where that was wrong too often the general
+;;; way is taken (general.coil).
+(module py.sites)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.var" :use [var-static])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.jit.code" :as code)
+(import "py.abi" :as abi)
+(import "py.host" :use *)
+(import "py.runtime" :use *)
+(import "py.build" :use *)
+(import "py.values" :use *)
+(import "py.general" :as general)
+(import "py.opcodes" :as op)
+
+(const PATIENCE 2)            ; how often code is left at an instruction before nothing is taken for granted there
+
+(def at-tag (var-static i64 0))
+(def at-basicsize (var-static i64 0))
+(def at-values-valid (var-static i64 0))
+(def at-values (var-static i64 0))
+(def at-dict-keys (var-static i64 0))
+(def at-keys-version (var-static i64 0))
+(def at-module-dict (var-static i64 0))
+(def managed-dict (var-static i64 0))
+(def module-type (var-static u64 0))
+(def text-equal (var-static u64 0))
+(def the-len (var-static u64 0))
+(def the-append (var-static u64 0))
+(def at-ascii (var-static i64 0))
+(defn constant-of [(name (ptr i8))] (-> i64)
+  (let [(mut out) 0 go (p/cast (fnptr (cc/NativeCc::C) [(ptr i8) (ptr i64)] i32) (p/cast (ptr i8) (.named-constant (host))))]
+    (when (!= (go name (mut out)) (: 0 i32)) (panic "the host lacks a constant that the compiler goes by"))
+    out))
+(defn begin-sites! [] (-> void)
+  (set at-tag (cast i64 (.type-tp-version-tag (layout))))
+  (set at-basicsize (offset c"PyTypeObject.tp_basicsize"))
+  (set at-values-valid (offset c"PyDictValues.valid"))
+  (set at-values (offset c"PyDictValues.values"))
+  (set at-dict-keys (offset c"PyDictObject.ma_keys"))
+  (set at-keys-version (offset c"PyDictKeysObject.dk_version"))
+  (set at-cached-keys (offset c"PyHeapTypeObject.ht_cached_keys"))
+  (set at-iteritem (offset c"PyTypeObject._tp_iteritem"))
+  (set at-iter (offset c"PyTypeObject.tp_iter"))
+  (set self-iter (c-function c"PyObject_SelfIter"))
+  (set at-getattro (offset c"PyTypeObject.tp_getattro"))
+  (set at-dictoffset (offset c"PyTypeObject.tp_dictoffset"))
+  (set at-descr-get (offset c"PyTypeObject.tp_descr_get"))
+  (set at-member (offset c"PyMemberDescrObject.d_member"))
+  (set at-member-type (offset c"PyMemberDef.type"))
+  (set at-member-offset (offset c"PyMemberDef.offset"))
+  (set at-member-flags (offset c"PyMemberDef.flags"))
+  (set member-type (c-function c"PyMemberDescr_Type"))
+  (set generic-getattr (c-function c"PyObject_GenericGetAttr"))
+  (set at-module-dict (offset c"PyModuleObject.md_dict"))
+  (set managed-dict (constant-of c"MANAGED_DICT_OFFSET"))
+  (set module-type (c-function c"PyModule_Type"))
+  (set at-ascii (offset c"PyASCIIObject.length"))
+  (set text-equal (address-of c"_PyUnicode_Equal"))
+  (set the-len (address-of c"callable_cache.len"))
+  (set the-append (address-of c"callable_cache.list_append")))
+(defn address-of [(name (ptr i8))] (-> u64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [(ptr i8)] u64) (p/cast (ptr i8) (.named-address (host)))) at (go name)]
+    (when (= at 0) (panic "the host lacks something that the compiler goes by"))
+    at))
+
+;;; ---- the caches ---------------------------------------------------------------------------------------
+;;; Of the instruction `i`, what is `n` units after it.
+(defn cache-at [(s (ptr Scope)) (i abi/Instr) (n i64)] (-> u64) (p/iadd (.code (.info (.fn s))) (cast u64 (* 2 (+ (cast i64 (.index i)) (+ n 1))))))
+(defn cache-unit [(s (ptr Scope)) (i abi/Instr) (n i64)] (-> i64) (cast i64 (load (p/cast (ptr u16) (cache-at s i n)))))
+(defn cache-half [(s (ptr Scope)) (i abi/Instr) (n i64)] (-> i64) (| (cache-unit s i n) (<< (cache-unit s i (+ n 1)) 16)))
+(defn cache-word [(s (ptr Scope)) (i abi/Instr) (n i64)] (-> u64) (cast u64 (| (cache-half s i n) (<< (cache-half s i (+ n 2)) 32))))
+
+(defn type-of-version [(v i64)] (-> u64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u32] u64) (p/cast (ptr i8) (.type-lookup-by-version (host))))] (if (= v 0) 0 (go (cast u32 v)))))
+;;; The code names `o`, so it keeps it.
+(defn keeping [(b (ptr Build)) (o u64)] (-> Val)
+  (when (not (immortal? o)) (push! (field (.version b) kept) (new-ref o)))
+  (constant o))
+
+;;; An object that something else has, as a reference of its own.
+(defn another [(b (ptr Build)) (o u32)] (-> Val) (reference (count-up! b o) OWNED))
+;;; An object that was somebody's and is ours now, or nothing: as a reference.
+(defn taken-over [(b (ptr Build)) (o u32)] (-> Val)
+  (let [r (variable b cop/T-I64) some (block! b) on (block! b)]
+    (give! b r (const! b (cast i64 NO-VALUE)))
+    (if! b o some on)
+    (at! b some)
+    ; The count of one that is never let go is negative.
+    (give! b r (op2 b cop/OP-OR o (op2 b cop/OP-LSHR (load-half! b o (count-at) COUNTS true) (const! b 63))))
+    (br! b on)
+    (at! b on)
+    (reference (take b r) OWNED)))
+
+;;; Whether place `k` can be an object of a type that is asked for.
+(defn object? [(x Val)] (-> bool) (or (= (.type x) REF) (= (.type x) MIXED)))
+;;; Place `k` is an object of type `cls` from here on, and all that is the same value; its address.
+(defn need-class! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (k i64) (cls u64)] (-> u32)
+  (when (= (.type (val-at s k)) MIXED) (do (need-type! b s pc k REF) (do)))
+  (let [x (val-at s k) o (untagged b (bits-in b x))]
+    (when (!= (.cls x) cls)
+      (do
+        (need! b s pc (type-is b o cls))
+        (has-class! s k cls)))
+    o))
+(defn has-class! [(s (ptr Scope)) (k i64) (cls u64)] (-> void)
+  (let [root (if (>= (.of (val-at s k)) 0) (.of (val-at s k)) k)]
+    (for [i (range 0 (all-places s))]
+      (when (or (= i k) (or (= i root) (= (.of (val-at s i)) root)))
+        (when (= (.type (val-at s i)) REF) (set! (.cls (elem (field s vals) i)) cls))))))
+;;; The same, for the type that had `version`, and has it still.
+(defn need-version! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (k i64) (cls u64) (version i64)] (-> u32)
+  (let [o (need-class! b s pc k cls)]
+    (need! b s pc (compare b cir/P-EQ (load-half! b (const! b (cast i64 cls)) (get at-tag) TYPES false) (const! b version)))
+    o))
+(defn trusting? [(s (ptr Scope)) (pc i64)] (-> bool) (< (stopped s pc) PATIENCE))
+
+;;; ---- attributes --------------------------------------------------------------------------------------------
+;;; That `o`, of type `cls`, has its attributes in itself; where they are in it.
+(defn need-values! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (o u32) (cls u64)] (-> i64)
+  (let [at (cast i64 (word cls (get at-basicsize))) f (.f b)
+        valid (cir/load-mem! f cop/T-I64 o (+ at (get at-values-valid)) 1 false)]
+    (cir/keeps! f valid FIELDS)
+    (need! b s pc (compare b cir/P-NE valid (const! b 0)))
+    at))
+(defn need-keys! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (cls u64) (version i64)] (-> void)
+  ; An object may have an attribute of its own by the name of one of its class: then the class knows another key.
+  (need! b s pc (compare b cir/P-EQ (load-half! b (const! b (cast i64 (word cls (get at-cached-keys)))) (get at-keys-version) FIELDS false) (const! b version))))
+
+;;; Attribute `name` of place `k`, an object of `cls`, by what the class says of it; false, and nothing
+;;; done, if that is not a plain thing to find.
+(const INLINE-VALUES 4) (const MANAGED-DICT 16) (const METHOD-DESCRIPTOR (<< 1 17))
+(const OBJECT-SLOT 16)        ; the type of a member that is a slot
+(def at-cached-keys (var-static i64 0))
+(def at-getattro (var-static i64 0))
+(def at-dictoffset (var-static i64 0))
+(def at-descr-get (var-static i64 0))
+(def at-member (var-static i64 0))
+(def at-member-type (var-static i64 0))
+(def at-member-offset (var-static i64 0))
+(def at-member-flags (var-static i64 0))
+(def member-type (var-static u64 0))
+(def generic-getattr (var-static u64 0))
+(defn attribute! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (k i64) (cls u64) (name u64) (method bool)] (-> bool)
+  (let [version (cast i64 (load (at [u32] cls (get at-tag)))) flags (cast i64 (word cls (cast i64 (.type-tp-flags (layout)))))
+        inside (!= (& flags INLINE-VALUES) 0) bare (and (= (& flags MANAGED-DICT) 0) (= (word cls (get at-dictoffset)) 0))
+        find (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (p/cast (ptr i8) (.type-lookup (host))))
+        look (p/cast (fnptr (cc/NativeCc::C) [u64 u64 (ptr u32)] i64) (p/cast (ptr i8) (.dict-keys-lookup (host))))]
+    (if (or (or (= version 0) (!= (word cls (get at-getattro)) (get generic-getattr))) (not (or inside bare)))
+        false
+        (let [(mut keys-version) (: 0 u32)
+              index (if inside (look (word cls (get at-cached-keys)) name (mut keys-version)) -1)
+              d (find cls name) t (if (= d 0) (: 0 u64) (type-of d))
+              own (>= index 0) keys (cast i64 keys-version)
+              member (if (= t (get member-type)) (word d (get at-member)) (: 0 u64))]
+          (cond
+            (and (= d 0) own)
+              (let [o (need-version! b s pc k cls version) at (need-values! b s pc o cls)
+                    v (load! b o (+ (+ at (get at-values)) (* 8 index)) FIELDS)]
+                (need! b s pc v)
+                (loaded! b s (another b v) method))
+            (= d 0) false
+            (!= member 0)
+              (if (or (!= (load (at [i32] member (get at-member-type))) (cast i32 OBJECT-SLOT)) (!= (load (at [i32] member (get at-member-flags))) (: 0 i32)))
+                  false
+                  (let [o (need-version! b s pc k cls version) v (load! b o (cast i64 (word member (get at-member-offset))) FIELDS)]
+                    (need! b s pc v)
+                    (loaded! b s (another b v) method)))
+            (or own (and inside (= keys 0))) false
+            (!= (& (cast i64 (word t (cast i64 (.type-tp-flags (layout))))) METHOD-DESCRIPTOR) 0)
+              (if (not method)
+                  false
+                  (do
+                    (class-says! b s pc k cls version inside keys)
+                    (let [self (pop-val! s)] (push-val! s (keeping b d)) (push-val! s self))
+                    true))
+            (= (word t (get at-descr-get)) 0)
+              (do (class-says! b s pc k cls version inside keys) (loaded! b s (keeping b d) method))
+            :else false)))))
+(defn class-says! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (k i64) (cls u64) (version i64) (inside bool) (keys i64)] (-> void)
+  (let [o (need-version! b s pc k cls version)]
+    (when inside (do (need-values! b s pc o cls) (need-keys! b s pc cls keys)))))
+;;; The one class that first code saw at `pc`, or 0.
+(defn only-kind [(s (ptr Scope)) (pc i64)] (-> u64)
+  (let [site (site-of s pc)]
+    (if (or (!= (.many site) 0) (!= (load (index (field site kinds) 1)) (: 0 u32))) 0 (type-of-version (cast i64 (load (index (field site kinds) 0)))))))
+(defn load-attr! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (i abi/Instr) (arg i64)] (-> bool)
+  (let [o (cast i64 (.opcode i)) k (on-stack s 0) x (val-at s k) method (!= (& arg 1) 0)
+        version (cache-half s i 1) cls (type-of-version version)]
+    (cond
+      (or (not (trusting? s pc)) (not (object? x))) false
+      (and (= o op/LOAD-ATTR-MODULE) (< (module-entry s x version (cache-unit s i 3)) 0)) false
+      (= o op/LOAD-ATTR-MODULE)
+        (let [m (need-class! b s pc k (get module-type)) keys (load! b (load! b m (get at-module-dict) FIELDS) (get at-dict-keys) FIELDS)]
+          (need! b s pc (compare b cir/P-EQ (load-half! b keys (get at-keys-version) FIELDS false) (const! b version)))
+          (let [at (module-entry s x version (cache-unit s i 3))]
+            (let [v (load! b keys at FIELDS)]
+              (need! b s pc v)
+              (loaded! b s (another b v) method))))
+      (= cls 0) false
+      (= o op/LOAD-ATTR-INSTANCE-VALUE)
+        (let [at (need-version! b s pc k cls version)]
+          (need-values! b s pc at cls)
+          (let [v (load! b at (cache-unit s i 3) FIELDS)]
+            (need! b s pc v)
+            (loaded! b s (another b v) method)))
+      (= o op/LOAD-ATTR-SLOT)
+        (let [at (need-version! b s pc k cls version) v (load! b at (cache-unit s i 3) FIELDS)]
+          (need! b s pc v)
+          (loaded! b s (another b v) method))
+      (or (= o op/LOAD-ATTR-METHOD-WITH-VALUES) (= o op/LOAD-ATTR-METHOD-NO-DICT))
+        (let [at (need-version! b s pc k cls version)]
+          (when (= o op/LOAD-ATTR-METHOD-WITH-VALUES) (do (need-values! b s pc at cls) (need-keys! b s pc cls (cache-half s i 3))))
+          (let [self (pop-val! s)] (push-val! s (keeping b (cache-word s i 5))) (push-val! s self))
+          true)
+      (or (= o op/LOAD-ATTR-NONDESCRIPTOR-WITH-VALUES) (= o op/LOAD-ATTR-NONDESCRIPTOR-NO-DICT))
+        (let [at (need-version! b s pc k cls version)]
+          (when (= o op/LOAD-ATTR-NONDESCRIPTOR-WITH-VALUES) (do (need-values! b s pc at cls) (need-keys! b s pc cls (cache-half s i 3))))
+          (loaded! b s (keeping b (cache-word s i 5)) false))
+      (= o op/LOAD-ATTR-CLASS)
+        (do
+          (when (= (.type x) MIXED) (do (need-type! b s pc k REF) (do)))
+          (need! b s pc (compare b cir/P-EQ (op2 b cop/OP-OR (bits-in b (val-at s k)) (const! b 1)) (const! b (cast i64 (p/ior cls 1)))))
+          (need! b s pc (compare b cir/P-EQ (load-half! b (const! b (cast i64 cls)) (get at-tag) TYPES false) (const! b version)))
+          (loaded! b s (keeping b (cache-word s i 5)) method))
+      (= o op/LOAD-ATTR-CLASS-WITH-METACLASS-CHECK)
+        ; `cls` is the class's class, which may say something else of the name one day.
+        (let [version (cache-half s i 3) owner (type-of-version version)]
+          (if (= owner 0)
+              false
+              (do
+                (when (= (.type x) MIXED) (do (need-type! b s pc k REF) (do)))
+                (need! b s pc (compare b cir/P-EQ (op2 b cop/OP-OR (bits-in b (val-at s k)) (const! b 1)) (const! b (cast i64 (p/ior owner 1)))))
+                (need! b s pc (compare b cir/P-EQ (load-half! b (const! b (cast i64 cls)) (get at-tag) TYPES false) (const! b (cache-half s i 1))))
+                (need! b s pc (compare b cir/P-EQ (load-half! b (const! b (cast i64 owner)) (get at-tag) TYPES false) (const! b version)))
+                (loaded! b s (keeping b (cache-word s i 5)) method))))
+      :else false)))
+(defn loaded! [(b (ptr Build)) (s (ptr Scope)) (x Val) (method bool)] (-> bool)
+  (drop! s)
+  (push-val! s x)
+  (when method (push-val! s (plain ABSENT (cir/none))))
+  true)
+;;; How far from its keys the value of a module's attribute is, or -1 if that cannot be told now.
+(defn module-entry [(s (ptr Scope)) (x Val) (version i64) (index i64)] (-> i64)
+  ; All dicts with names for keys and as many bits for them are alike; the bits are in the keys.
+  (let [keys (if (known? x) (word (word (.known x) (get at-module-dict)) (get at-dict-keys)) 0)]
+    (if (or (= keys 0) (!= (cast i64 (load (at [u32] keys (get at-keys-version)))) version)) -1 (entry-offset keys index))))
+(defn entry-offset [(keys u64) (index i64)] (-> i64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 i64] i64) (p/cast (ptr i8) (.dict-keys-value-offset (host))))] (go keys index)))
+
+(defn store-attr! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (i abi/Instr)] (-> bool)
+  (let [o (cast i64 (.opcode i)) k (on-stack s 0) version (cache-half s i 1) cls (type-of-version version) at-field (cache-unit s i 3)]
+    (cond
+      (or (or (not (trusting? s pc)) (= cls 0)) (or (not (object? (val-at s k))) (= (.type (top s 1)) ABSENT))) false
+      (or (= o op/STORE-ATTR-INSTANCE-VALUE) (= o op/STORE-ATTR-SLOT))
+        (let [owner (need-version! b s pc k cls version) inside (= o op/STORE-ATTR-INSTANCE-VALUE)
+              at (if inside (need-values! b s pc owner cls) 0)]
+          (when inside (need! b s pc (compare b cir/P-EQ (load! b owner (get managed-dict) FIELDS) (const! b 0))))
+          (boxed! b s (on-stack s 1))
+          (let [x (pop-val! s) v (pop-val! s) old (load! b owner at-field FIELDS)]
+            (store-to! b owner at-field (untagged b (as-ref! b v)) FIELDS)
+            (when inside
+              ; The first value there: what order they came in is kept.
+              (let [first (block! b) on (block! b)]
+                (if! b old on first)
+                (at! b first)
+                (call! b (symbol-at! b (.dict-values-add-to-insertion-order (host)))
+                       [(op2 b cop/OP-ADD owner (const! b at)) (const! b (>> (- (- at-field at) (get at-values)) 3))] [])
+                (br! b on)
+                (at! b on)))
+            (later! s x)
+            (later! s (taken-over b old)))
+          true)
+      :else false)))
+
+;;; ---- globals ---------------------------------------------------------------------------------------------------
+(defn load-global! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (i abi/Instr) (arg i64)] (-> bool)
+  (let [o (cast i64 (.opcode i)) l (layout) index (cache-unit s i 3) globals (.globals (.fn s)) builtins (.builtins (.fn s))]
+    (if (or (>= (cast i64 (load (index (.stops (.fn s)) pc))) PATIENCE) (not (or (= o op/LOAD-GLOBAL-MODULE) (= o op/LOAD-GLOBAL-BUILTIN))))
+        false
+        (let [inside (= o op/LOAD-GLOBAL-MODULE)
+              dict (if inside globals builtins) version (cache-unit s i (if inside 1 2)) keys (if (= dict 0) 0 (word dict (get at-dict-keys)))]
+          (if (or (= keys 0) (!= (cast i64 (load (at [u32] keys (get at-keys-version)))) version))
+              false
+              (let [at (entry-offset keys index) now (word keys at)]
+                (when (not inside) (do (keys-of! b s pc (cast i64 (.frame-f-globals l)) (cache-unit s i 1)) (do)))
+                (let [there (keys-of! b s pc (cast i64 (if inside (.frame-f-globals l) (.frame-f-builtins l))) version) v (load! b there at FIELDS)]
+                  (if (and (!= now 0) (lasting? now))
+                      ; A function or a class: all that is known of it helps where it is used.
+                      (do (need! b s pc (compare b cir/P-EQ v (const! b (cast i64 now)))) (push-val! s (keeping b now)))
+                      (do (need! b s pc v) (push-val! s (another b v))))
+                  (when (!= (& arg 1) 0) (push-val! s (plain ABSENT (cir/none))))
+                  true)))))))
+(defn keys-of! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (at-dict i64) (version i64)] (-> u32)
+  (let [dict (if (not (framed? b s))
+                 (const! b (cast i64 (if (= at-dict (cast i64 (.frame-f-globals (layout)))) (.globals (.fn s)) (.builtins (.fn s)))))
+                 (load! b (.frame b) at-dict FIXED))
+        keys (load! b dict (get at-dict-keys) FIELDS)]
+    (need! b s pc (compare b cir/P-EQ (load-half! b keys (get at-keys-version) FIELDS false) (const! b version)))
+    keys))
+(defn lasting? [(o u64)] (-> bool)
+  (let [t (type-of o)]
+    (or (or (= t (.function-type (objects))) (= t (get general/builtin-type))) (or (or (immortal? o) (= t (get module-type))) (!= (& (cast i64 (load (at [u32] t (cast i64 (.type-tp-flags (layout)))))) general/TYPE-SUBCLASS) 0)))))
+
+;;; ---- what is in containers -----------------------------------------------------------------------------------------
+(defn size-at [] (-> i64) (cast i64 (.var-ob-size (layout))))
+(defn whole-at! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (k i64)] (-> bool)
+  (let [x (val-at s k)] (if (or (= (.type x) FLOAT) (not (can-be? (.type x) INT))) (= (.type x) TRUTH) (do (need-type! b s pc k INT) true))))
+(defn subscript! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (o i64)] (-> bool)
+  (let [k (on-stack s 1) l (layout) all (objects)
+        cls (cond (= o op/BINARY-OP-SUBSCR-LIST-INT) (.list-type all) (= o op/BINARY-OP-SUBSCR-TUPLE-INT) (.tuple-type all) :else (: 0 u64))]
+    (if (or (= cls 0) (or (not (trusting? s pc)) (or (not (object? (val-at s k))) (not (whole-at! b s pc (on-stack s 0))))))
+        false
+        (let [at (need-class! b s pc k cls) n (.v (top s 0)) size (load! b at (size-at) FIELDS)
+              ; From the end, if it is negative.
+              i (op2 b cop/OP-ADD n (op2 b cop/OP-AND (op2 b cop/OP-ASHR n (const! b 63)) size))]
+          (need! b s pc (compare b cir/P-ULT i size))
+          (let [items (if (= cls (.list-type all)) (load! b at (cast i64 (.list-ob-item l)) FIELDS) (op2 b cop/OP-ADD at (const! b (cast i64 (.tuple-ob-item l)))))
+                v (load! b (op2 b cop/OP-ADD items (op2 b cop/OP-SHL i (const! b 3))) 0 FIELDS)
+                x (another b v)]
+            (drop! s) (drop! s) (push-val! s x)
+            true)))))
+(defn store-subscript! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (o i64)] (-> bool)
+  (let [k (on-stack s 1) l (layout) cls (.list-type (objects))]
+    (if (or (!= o op/STORE-SUBSCR-LIST-INT) (or (not (trusting? s pc)) (or (not (object? (val-at s k))) (not (whole-at! b s pc (on-stack s 0))))))
+        false
+        (let [at (need-class! b s pc k cls) n (.v (top s 0)) size (load! b at (size-at) FIELDS)
+              i (op2 b cop/OP-ADD n (op2 b cop/OP-AND (op2 b cop/OP-ASHR n (const! b 63)) size))]
+          (need! b s pc (compare b cir/P-ULT i size))
+          (boxed! b s (on-stack s 2))
+          (let [place (op2 b cop/OP-ADD (load! b at (cast i64 (.list-ob-item l)) FIELDS) (op2 b cop/OP-SHL i (const! b 3))) old (load! b place 0 FIELDS)]
+            (drop! s)
+            (let [list (pop-val! s) x (pop-val! s)]
+              (store-to! b place 0 (untagged b (as-ref! b x)) FIELDS)
+              (later! s list)
+              (later! s (taken-over b old))))
+          true))))
+(def at-iteritem (var-static i64 0))
+(def at-iter (var-static i64 0))
+(def self-iter (var-static u64 0))
+;;; What a loop goes over, where that is its own iterator, or is gone over by place: it stays, with the number
+;;; of its next item, or nothing.
+(defn begin-loop! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (o i64)] (-> bool)
+  (let [k (on-stack s 0) x (val-at s k) by-place (= o op/GET-ITER-VIRTUAL)]
+    (if (or (not (or by-place (= o op/GET-ITER-SELF))) (or (not (trusting? s pc)) (not (object? x))))
+        false
+        (do
+          (when (= (.type x) MIXED) (do (need-type! b s pc k REF) (do)))
+          (let [x (val-at s k) all (objects)]
+            (when (not (and by-place (or (= (.cls x) (.list-type all)) (= (.cls x) (.tuple-type all)))))
+              (let [t (load! b (untagged b (bits-in b x)) (cast i64 (.ob-type (layout))) FIXED)]
+                (need! b s pc (if by-place
+                                  (compare b cir/P-NE (load! b t (get at-iteritem) TYPES) (const! b 0))
+                                  (compare b cir/P-EQ (load! b t (get at-iter) TYPES) (const! b (cast i64 (get self-iter)))))))))
+          ; An iterator that is a variable's too is counted for that: only one that nobody else has is taken apart.
+          (when (not by-place) (put! s k (owned! b (val-at s k))))
+          (push-val! s (reference (const! b (if by-place 3 (cast i64 NO-VALUE))) OWNED))
+          true))))
+;;; The type of what is gone over by place, if it is one of those.
+(defn gone-over [(s (ptr Scope)) (pc i64) (o i64)] (-> u64)
+  (let [all (objects)]
+    (cond (or (not (trusting? s pc)) (not (object? (top s 1)))) 0
+          (= o op/FOR-ITER-LIST) (.list-type all)
+          (= o op/FOR-ITER-TUPLE) (.tuple-type all)
+          :else 0)))
+(defn items-of [(b (ptr Build)) (at u32) (cls u64)] (-> u32)
+  (let [l (layout)]
+    (if (= cls (.list-type (objects))) (load! b at (cast i64 (.list-ob-item l)) FIELDS) (op2 b cop/OP-ADD at (const! b (cast i64 (.tuple-ob-item l)))))))
+(defn unpack-tuple! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (o i64) (n i64)] (-> bool)
+  (let [k (on-stack s 0) l (layout) all (objects)
+        cls (cond (or (= o op/UNPACK-SEQUENCE-TWO-TUPLE) (= o op/UNPACK-SEQUENCE-TUPLE)) (.tuple-type all) (= o op/UNPACK-SEQUENCE-LIST) (.list-type all) :else (: 0 u64))]
+    (if (or (= cls 0) (or (not (trusting? s pc)) (not (object? (val-at s k)))))
+        false
+        (let [at (need-class! b s pc k cls)]
+          (need! b s pc (compare b cir/P-EQ (load! b at (size-at) FIELDS) (const! b n)))
+          (let [items (if (= cls (.list-type all)) (load! b at (cast i64 (.list-ob-item l)) FIELDS) (op2 b cop/OP-ADD at (const! b (cast i64 (.tuple-ob-item l)))))]
+            (drop! s)
+            (for [j (range 0 n)] (push-val! s (another b (load! b items (* 8 (- (- n 1) j)) FIELDS)))))
+          true))))
+;;; Whether what is on top is true, where its type says that at a glance; nothing if not.
+(defn plain-truth! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (o i64)] (-> u32)
+  (let [k (on-stack s 0) all (objects)]
+    (cond
+      (or (not (trusting? s pc)) (not (object? (val-at s k)))) (cir/none)
+      (= o op/TO-BOOL-LIST) (let [at (need-class! b s pc k (.list-type all))] (compare b cir/P-NE (load! b at (size-at) FIELDS) (const! b 0)))
+      (= o op/TO-BOOL-STR) (let [at (need-class! b s pc k (.unicode-type all))] (compare b cir/P-NE (load! b at (get at-ascii) FIXED) (const! b 0)))
+      :else (cir/none))))
+
+;;; ---- text and calls of what everybody calls ------------------------------------------------------------------------
+;;; Whether the two on top, both text, are the same, or (`differ`) not; false if they are not known to be text.
+(defn same-text! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (o i64) (differ bool)] (-> bool)
+  (let [t (.unicode-type (objects))]
+    (if (or (!= o op/COMPARE-OP-STR) (or (not (trusting? s pc)) (or (not (object? (top s 0))) (not (object? (top s 1))))))
+        false
+        (let [x (need-class! b s pc (on-stack s 1) t) y (need-class! b s pc (on-stack s 0) t)
+              r (variable b cop/T-I64) differs (block! b) on (block! b)]
+          (give! b r (const! b 1))
+          (if! b (compare b cir/P-EQ x y) on differs)
+          (at! b differs)
+          (give! b r (op2 b cop/OP-AND (call! b (symbol-at! b (get text-equal)) [x y] []) (const! b 1)))
+          (br! b on)
+          (at! b on)
+          (let [same (take b r)]
+            (drop! s) (drop! s)
+            (push-val! s (plain TRUTH (if differ (op2 b cop/OP-XOR same (const! b 1)) same))))
+          true))))
+;;; Calls whose function is known, and that run nothing.
+(defn known-call! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (arg i64)] (-> bool)
+  (if (or (!= arg 1) (not (trusting? s pc)))
+      false
+      (let [f (top s 2) self (top s 1) x (top s 0) all (objects)]
+        (cond
+          (not (known? f)) false
+          (and (= (.known f) (get the-len)) (and (= (.type self) ABSENT) (object? x)))
+            (let [t (.cls x)]
+              (if (not (or (= t (.list-type all)) (or (= t (.tuple-type all)) (= t (.unicode-type all)))))
+                  false
+                  (let [n (load! b (untagged b (bits-in b x)) (if (= t (.unicode-type all)) (get at-ascii) (size-at)) FIELDS)]
+                    (drop! s) (drop! s) (drop! s)
+                    (push-val! s (plain INT n))
+                    true)))
+          (and (= (.known f) (get the-append)) (object? self))
+            (let [l (layout) list (need-class! b s pc (on-stack s 1) (.list-type all)) n (load! b list (size-at) FIELDS)]
+              ; Where there is room; else the list is made larger the general way.
+              (boxed! b s (on-stack s 0))
+              (let [room (load! b list (cast i64 (.list-allocated l)) FIELDS) r (variable b cop/T-I64) fits (block! b) grows (cold! b) bad (cold! b) on (block! b)
+                    v (untagged b (as-ref! b (pop-val! s)))]
+                (push-val! s (reference (op2 b cop/OP-OR v (const! b 1)) BORROWED))
+                (if! b (compare b cir/P-SLT n room) fits grows)
+                (at! b fits)
+                (store-to! b (op2 b cop/OP-ADD (load! b list (cast i64 (.list-ob-item l)) FIELDS) (op2 b cop/OP-SHL n (const! b 3))) 0 v FIELDS)
+                (store-to! b list (size-at) (op2 b cop/OP-ADD n (const! b 1)) FIELDS)
+                (br! b on)
+                (at! b grows)
+                ; It takes the item, also where it raises.
+                (give! b r (call! b (symbol-at! b (.list-append-steal (host))) [list v] []))
+                (if! b (compare b cir/P-EQ (op2 b cop/OP-AND (take b r) (const! b 0xffffffff)) (const! b 0)) on bad)
+                (at! b bad)
+                (pop-val! s)
+                (push-val! s (plain ABSENT (cir/none)))
+                (leave! b s pc LEFT-RAISED)
+                (at! b on)
+                (pop-val! s) (drop! s) (drop! s)
+                (push-val! s (constant (.none all)))
+                true))
+          :else false))))

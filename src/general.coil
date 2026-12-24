@@ -1,0 +1,622 @@
+;;; What an instruction does whatever its operands are: a function for each, as the interpreter's own
+;;; does it (Python/bytecodes.c), out of the functions the host has.
+;;;
+;;; All are called alike. `p` has the references the instruction takes, which stay the caller's: it
+;;; shows them on the function's stack during the call, so an instruction that raises leaves the frame
+;;; as the interpreter wants it. What is given back is written over them from `p` on, as new references.
+;;; `arg` is the instruction's argument, or what is left of it; `name` an object it names. The result is
+;;; not negative if all went well, and else says what the function is left for.
+(module py.general)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [var-static])
+(import "py.abi" :as abi)
+(import "py.host" :use *)
+(import "native-backend.jit.tier" :as tier)
+(import "py.opcodes" :as op)
+(import "py.runtime" :use *)
+
+(const RAISED -1)
+(const ASK -2)                ; nothing was done: the interpreter does all of it
+(const DONE 0)
+
+;;; The host's functions, which its program has: the plugin is linked with their names open.
+(extern PyObject_RichCompare :cc (cc/NativeCc::C) [u64 u64 i32] (-> u64))
+(extern PyObject_IsTrue :cc (cc/NativeCc::C) [u64] (-> i32))
+(extern PySequence_Contains :cc (cc/NativeCc::C) [u64 u64] (-> i32))
+(extern PyNumber_Negative :cc (cc/NativeCc::C) [u64] (-> u64))
+(extern PyNumber_Invert :cc (cc/NativeCc::C) [u64] (-> u64))
+(extern PyObject_SetItem :cc (cc/NativeCc::C) [u64 u64 u64] (-> i32))
+(extern PyObject_DelItem :cc (cc/NativeCc::C) [u64 u64] (-> i32))
+(extern PyObject_SetAttr :cc (cc/NativeCc::C) [u64 u64 u64] (-> i32))
+(extern _PyList_BinarySlice :cc (cc/NativeCc::C) [u64 u64 u64] (-> u64))
+(extern _PyTuple_BinarySlice :cc (cc/NativeCc::C) [u64 u64 u64] (-> u64))
+(extern _PyUnicode_BinarySlice :cc (cc/NativeCc::C) [u64 u64 u64] (-> u64))
+(extern PySlice_New :cc (cc/NativeCc::C) [u64 u64 u64] (-> u64))
+(extern PyObject_GetItem :cc (cc/NativeCc::C) [u64 u64] (-> u64))
+(extern Py_DecRef :cc (cc/NativeCc::C) [u64] (-> void))
+(extern Py_IncRef :cc (cc/NativeCc::C) [u64] (-> void))
+(extern _PyEval_LoadGlobalStackRef :cc (cc/NativeCc::C) [u64 u64 u64 u64] (-> void))
+(extern _PyObject_GetAttrStackRef :cc (cc/NativeCc::C) [u64 u64] (-> u64))
+(extern _Py_LoadAttr_StackRefSteal :cc (cc/NativeCc::C) [u64 u64 u64 u64] (-> u64))
+(extern _PyEval_GetIter :cc (cc/NativeCc::C) [u64 u64 i32] (-> u64))
+(extern _PyForIter_VirtualIteratorNext :cc (cc/NativeCc::C) [u64 u64 u64 u64] (-> u64))
+(extern _PyEval_UnpackIterableStackRef :cc (cc/NativeCc::C) [u64 u64 i32 i32 u64] (-> i32))
+(extern PyIter_Send :cc (cc/NativeCc::C) [u64 u64 u64] (-> i32))
+(extern _PyEval_GetAwaitable :cc (cc/NativeCc::C) [u64 i32] (-> u64))
+(extern _PyEval_GetANext :cc (cc/NativeCc::C) [u64] (-> u64))
+(extern PyObject_Vectorcall :cc (cc/NativeCc::C) [u64 u64 u64 u64] (-> u64))
+(extern PyObject_Call :cc (cc/NativeCc::C) [u64 u64 u64] (-> u64))
+(extern _Py_ReachedRecursionLimitWithMargin :cc (cc/NativeCc::C) [u64 i32] (-> i32))
+(extern _PyTuple_FromStackRefStealOnSuccess :cc (cc/NativeCc::C) [u64 u64] (-> u64))
+(extern _PyList_FromStackRefStealOnSuccess :cc (cc/NativeCc::C) [u64 u64] (-> u64))
+(extern _Py_BuildMap_StackRefSteal :cc (cc/NativeCc::C) [u64 i32] (-> u64))
+(extern _Py_BuildString_StackRefSteal :cc (cc/NativeCc::C) [u64 i32] (-> u64))
+(extern PySet_New :cc (cc/NativeCc::C) [u64] (-> u64))
+(extern PySet_Add :cc (cc/NativeCc::C) [u64 u64] (-> i32))
+(extern PyList_Append :cc (cc/NativeCc::C) [u64 u64] (-> i32))
+(extern PyDict_SetItem :cc (cc/NativeCc::C) [u64 u64 u64] (-> i32))
+(extern _PyList_Extend :cc (cc/NativeCc::C) [u64 u64] (-> u64))
+(extern _PySet_Update :cc (cc/NativeCc::C) [u64 u64] (-> i32))
+(extern PyDict_Update :cc (cc/NativeCc::C) [u64 u64] (-> i32))
+(extern _PyDict_MergeUniq :cc (cc/NativeCc::C) [u64 u64 u64] (-> i32))
+(extern _PyEval_FormatKwargsError :cc (cc/NativeCc::C) [u64 u64 u64 u64] (-> void))
+(extern PyObject_Format :cc (cc/NativeCc::C) [u64 u64] (-> u64))
+(extern PyFunction_New :cc (cc/NativeCc::C) [u64 u64] (-> u64))
+(extern _PyFunction_SetVersion :cc (cc/NativeCc::C) [u64 i32] (-> void))
+(extern PyCell_New :cc (cc/NativeCc::C) [u64] (-> u64))
+(extern _PyEval_ImportName :cc (cc/NativeCc::C) [u64 u64 u64 u64 u64 u64 u64] (-> u64))
+(extern _PyEval_ImportFrom :cc (cc/NativeCc::C) [u64 u64 u64] (-> u64))
+(extern _PyEval_LoadName :cc (cc/NativeCc::C) [u64 u64 u64] (-> u64))
+(extern _PyEval_StoreName :cc (cc/NativeCc::C) [u64 u64 u64 u64] (-> i32))
+(extern PyDict_Pop :cc (cc/NativeCc::C) [u64 u64 u64] (-> i32))
+(extern PyObject_Length :cc (cc/NativeCc::C) [u64] (-> u64))
+(extern _PyEval_MatchKeys :cc (cc/NativeCc::C) [u64 u64 u64] (-> u64))
+(extern _PyEval_MatchClass :cc (cc/NativeCc::C) [u64 u64 u64 u64 u64] (-> u64))
+(extern PyErr_Clear :cc (cc/NativeCc::C) [] (-> void))
+(extern PyErr_Occurred :cc (cc/NativeCc::C) [] (-> u64))
+(extern PyErr_ExceptionMatches :cc (cc/NativeCc::C) [u64] (-> i32))
+(extern _PyObject_LookupSpecialMethod :cc (cc/NativeCc::C) [u64 u64 u64] (-> i32))
+(extern _PySuper_Lookup :cc (cc/NativeCc::C) [u64 u64 u64 u64] (-> u64))
+(extern PyObject_GetAttr :cc (cc/NativeCc::C) [u64 u64] (-> u64))
+(extern _PyMapping_GetOptionalItem2 :cc (cc/NativeCc::C) [u64 u64 u64] (-> u64))
+(extern PyUnicode_Append :cc (cc/NativeCc::C) [u64 u64] (-> void))
+;;; Tables of the host.
+(def pyeval-binaryops-at (var-static u64 0))
+(def pyeval-conversionfuncs-at (var-static u64 0))
+(def pyintrinsics-unaryfunctions-at (var-static u64 0))
+(def pyintrinsics-binaryfunctions-at (var-static u64 0))
+(def py-functionattributeoffsets-at (var-static u64 0))
+(def py-specialmethods-at (var-static u64 0))
+(defn find-tables! [] (-> void)
+  (set pyeval-binaryops-at (c-function c"_PyEval_BinaryOps"))
+  (set pyeval-conversionfuncs-at (c-function c"_PyEval_ConversionFuncs"))
+  (set pyintrinsics-unaryfunctions-at (c-function c"_PyIntrinsics_UnaryFunctions"))
+  (set pyintrinsics-binaryfunctions-at (c-function c"_PyIntrinsics_BinaryFunctions"))
+  (set py-functionattributeoffsets-at (c-function c"_Py_FunctionAttributeOffsets"))
+  (set py-specialmethods-at (c-function c"_Py_SpecialMethods")))
+
+;;; An object that is ours as a reference.
+(defn mine [(o u64)] (-> u64) (if (immortal? o) (p/ior o (: 1 u64)) o))
+(defn arg-of [(p (ptr u64)) (i i64)] (-> u64) (object-of (load (index p i))))
+;;; The one result, or that it raised.
+(defn gives! [(p (ptr u64)) (o u64)] (-> i64) (if (= o 0) RAISED (do (store! p (mine o)) DONE)))
+(defn went [(how i32)] (-> i64) (if (< how (: 0 i32)) RAISED (cast i64 how)))
+(defn entry [(table u64) (i i64) (size i64)] (-> (ptr i8)) (p/cast (ptr i8) (word table (* i size))))
+;;; `frame` is the function's frame, or if that is in place of a call the function itself, and 1.
+(defn in-place? [(frame u64)] (-> bool) (= (p/iand frame (: 1 u64)) 1))
+(defn globals-of [(frame u64)] (-> u64) (if (in-place? frame) (word (object-of frame) (get at-func-globals)) (word frame (cast i64 (.frame-f-globals (layout))))))
+(defn builtins-of [(frame u64)] (-> u64) (if (in-place? frame) (word (object-of frame) (get at-func-builtins)) (word frame (cast i64 (.frame-f-builtins (layout))))))
+(defn locals-of [(frame u64)] (-> u64) (if (in-place? frame) 0 (word frame (cast i64 (.frame-f-locals (layout))))))
+(def at-func-globals (var-static i64 0))
+(def at-func-builtins (var-static i64 0))
+(def at-func-version (var-static i64 0))
+(def at-func-defaults (var-static i64 0))
+(def at-func-closure (var-static i64 0))
+(defn objects-in! [(p (ptr u64)) (n i64)] (-> void) (for [i (range 0 n)] (store! (index p i) (arg-of p i))))
+(defn dup-all! [(p (ptr u64)) (n i64)] (-> void) (for [i (range 0 n)] (store! (index p i) (again (load (index p i))))))
+(const NO-REF 2)              ; what the host gives for a reference where it raised
+(const TYPE-SUBCLASS 0x80000000)
+(const TYPE-HEAP (<< 1 9))
+(def at-cell (var-static i64 0))
+(def at-getattro (var-static i64 0))
+(def super-type (var-static u64 0))
+(def generic-getattr (var-static u64 0))
+(defn begin-general! [] (-> void)
+  (find-tables!)
+  (begin-calls!)
+  (begin-builtins!)
+  (set at-cell (offset c"PyCellObject.ob_ref"))
+  (set at-getattro (offset c"PyTypeObject.tp_getattro"))
+  (set super-type (c-function c"PySuper_Type"))
+  (set generic-getattr (c-function c"PyObject_GenericGetAttr")))
+;;; Its object, counted once more for something that is to have it.
+(defn object-counted [(ref u64)] (-> u64) (do (Py_IncRef (object-of ref)) (object-of ref)))
+;;; What was made of references that it takes if it can be made.
+(defn built! [(p (ptr u64)) (n i64) (o u64)] (-> i64)
+  (when (= o 0) (for [i (range 0 n)] (close-ref (load (index p i)))))
+  (gives! p o))
+
+;;; l r -> l op r
+(defn binary-op :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (entry (get pyeval-binaryops-at) arg 8))] (gives! p (go (arg-of p 0) (arg-of p 1)))))
+;;; l r -> the result, an object
+(defn compare :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (gives! p (PyObject_RichCompare (arg-of p 0) (arg-of p 1) (cast i32 arg))))
+;;; l r -> nothing; whether it holds is the result
+(defn compare-truth :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [o (PyObject_RichCompare (arg-of p 0) (arg-of p 1) (cast i32 arg))]
+    (cond (= o 0) RAISED
+          (= o (.true (objects))) 1
+          (= o (.false (objects))) 0
+          :else (let [t (PyObject_IsTrue o)] (Py_DecRef o) (went t)))))
+;;; x -> nothing; whether it is true is the result
+(defn truth :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (PyObject_IsTrue (arg-of p 0))))
+;;; x in-what -> nothing
+(defn contains :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (PySequence_Contains (arg-of p 1) (arg-of p 0))))
+;;; x -> -x
+(defn negative :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (gives! p (PyNumber_Negative (arg-of p 0))))
+;;; x -> ~x
+(defn invert :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (gives! p (PyNumber_Invert (arg-of p 0))))
+;;; value container key
+(defn store-subscr :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (PyObject_SetItem (arg-of p 1) (arg-of p 2) (arg-of p 0))))
+;;; container key
+(defn delete-subscr :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (PyObject_DelItem (arg-of p 0) (arg-of p 1))))
+;;; value owner
+(defn store-attr :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (PyObject_SetAttr (arg-of p 1) name (arg-of p 0))))
+;;; container start stop -> the part
+(defn binary-slice :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [o (arg-of p 0) x (arg-of p 1) y (arg-of p 2) t (type-of o) all (objects)]
+    (gives! p (cond (= t (.list-type all)) (_PyList_BinarySlice o x y)
+                    (= t (.tuple-type all)) (_PyTuple_BinarySlice o x y)
+                    (= t (.unicode-type all)) (_PyUnicode_BinarySlice o x y)
+                    :else (let [cut (PySlice_New x y 0)]
+                            (if (= cut 0) cut (let [r (PyObject_GetItem o cut)] (Py_DecRef cut) r)))))))
+;;; value container start stop
+(defn store-slice :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [cut (PySlice_New (arg-of p 2) (arg-of p 3) 0)]
+    (if (= cut 0) RAISED (let [r (PyObject_SetItem (arg-of p 1) cut (arg-of p 0))] (Py_DecRef cut) (went r)))))
+;;; start stop and perhaps step
+(defn build-slice :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (gives! p (PySlice_New (arg-of p 0) (arg-of p 1) (if (= arg 3) (arg-of p 2) 0))))
+;;; -> what `name` is
+(defn load-global :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (do (_PyEval_LoadGlobalStackRef (globals-of frame) (builtins-of frame) name (p/cast u64 p)) (if (= (load p) NO-VALUE) RAISED DONE)))
+;;; owner -> its attribute
+(defn load-attr :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [r (_PyObject_GetAttrStackRef (arg-of p 0) name)] (store! p r) (if (= r NO-VALUE) RAISED DONE)))
+;;; owner -> what to call, and the owner if that wants it, else no value
+(defn load-method :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [r (_Py_LoadAttr_StackRefSteal ts (again (load p)) name (p/cast u64 (index p 1)))] (store! p r) (if (= r NO-VALUE) RAISED DONE)))
+;;; iterable -> iterator, and what goes with it
+(defn get-iter :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [r (_PyEval_GetIter (again (load p)) (p/cast u64 (index p 1)) (cast i32 arg))] (store! p r) (if (= r NO-REF) RAISED DONE)))
+;;; iterator, what goes with it -> that, the next item; the result is 1 if there is none
+(defn for-iter :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [with (load (index p 1)) (mut now) with
+        x (_PyForIter_VirtualIteratorNext ts (current-frame ts) (load p) (p/cast u64 (p/cast (ptr u64) (mut now))))]
+    (store! p now)
+    (store! (index p 1) x)
+    (cond (= x NO-REF) RAISED (= x NO-VALUE) 1 :else DONE)))
+;;; receiver, what goes with it, what is sent -> what goes with it, what it yields; the result is 1
+;;; if it is done, and that is what it gave back
+(const SEND-RETURNS 0) (const SEND-RAISES -1)
+(defn send :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [with (load (index p 1)) v (load (index p 2))]
+    (if (and (!= with NO-VALUE) (= (object-of v) (.none (objects))))
+        (let [(mut now) with x (_PyForIter_VirtualIteratorNext ts (current-frame ts) (load p) (p/cast u64 (p/cast (ptr u64) (mut now))))]
+          (cond (= x NO-REF) RAISED
+                ; What was sent, None, is what it gives back.
+                (= x NO-VALUE) (do (store! p now) (store! (index p 1) (again v)) 1)
+                :else (do (store! p now) (store! (index p 1) x) DONE)))
+        (let [(mut out) (: 0 u64) how (cast i64 (PyIter_Send (arg-of p 0) (arg-of p 2) (p/cast u64 (p/cast (ptr u64) (mut out)))))]
+          (if (= how SEND-RAISES)
+              RAISED
+              (do (store! p with) (store! (index p 1) (steal-ref out))
+                  (if (= how SEND-RETURNS) 1 DONE)))))))
+;;; what is waited for -> its iterator
+(defn get-awaitable :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (gives! p (_PyEval_GetAwaitable (arg-of p 0) (cast i32 arg))))
+;;; an asynchronous iterator -> what its next item is waited for by
+(defn get-anext :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (gives! p (_PyEval_GetANext (arg-of p 0))))
+;;; iterable -> `arg` items (its low byte), the rest and `arg`/256 more if there is a rest (`name` is 1), the first on top
+(defn unpack :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [before (& arg 255) after (if (= name 0) -1 (>> arg 8)) n (+ before (+ after 1)) o (arg-of p 0)]
+    (if (= (_PyEval_UnpackIterableStackRef ts o (cast i32 before) (cast i32 after) (p/cast u64 (index p n))) (: 0 i32)) RAISED DONE)))
+;;; callable, self or no value, `arg` arguments, and the names of the last ones if `name` is 1 -> the
+;;; result. All of them are given up, whatever happens.
+(defn call :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [names (if (= name 0) (: 0 u64) (arg-of p (+ arg 2))) named (if (= names 0) 0 (cast i64 (word names (cast i64 (.var-ob-size (layout))))))
+        bound (!= (load (index p 1)) NO-VALUE) f (arg-of p 0)]
+    (cond
+      (python-function? ts f)
+        (let [how (call-python! p ts frame f (index p (if bound 1 2)) (if bound (+ arg 1) arg) names named)]
+          (when (!= names 0) (Py_DecRef names))
+          how)
+      (and (and (not bound) (= (type-of f) (get method-type))) (python-function? ts (word f (get at-im-func))))
+        (let [inner (new-ref (word f (get at-im-func)))]
+          (store! (index p 1) (new-ref (word f (get at-im-self))))
+          (close-ref (load p))
+          (store! p inner)
+          (let [how (call-python! p ts frame (object-of inner) (index p 1) (+ arg 1) names named)]
+            (when (!= names 0) (Py_DecRef names))
+            how))
+      :else
+        (let [all (+ arg (if (= name 0) 2 3)) lent (lent-in p all)]
+          (objects-in! p all)
+          (let [o (call-native p arg bound named names f)]
+            ; The first item is where the result goes, so it is kept till last.
+            (for [i (range 0 all)] (let [x (load (index p i))] (when (and (!= x 0) (= (& (>> lent (min i 62)) 1) 0)) (Py_DecRef x))))
+            (gives! p o))))))
+;;; Which of the references are not counted, a bit for each. There is none for those from the 62nd on: they are made to be.
+(defn lent-in [(p (ptr u64)) (n i64)] (-> i64)
+  (let [(mut bits) 0]
+    (for [i (range 0 n)]
+      (when (not (counted? (load (index p i))))
+        (if (< i 62) (set! bits (| bits (<< 1 i))) (when (!= (arg-of p i) 0) (Py_IncRef (arg-of p i))))))
+    bits))
+(defn call-native [(p (ptr u64)) (arg i64) (bound bool) (named i64) (names u64) (f u64)] (-> u64)
+  (let [first (if bound 1 2) n (- (if bound (+ arg 1) arg) named)
+        ; A method of a built-in type, or a built-in function, that takes no more than one thing is called as itself.
+        method (cond (!= names 0) (: 0 u64)
+                     (and (and bound (<= arg 1)) (and (= (type-of f) (get descriptor-type)) (= (type-of (load (index p 1))) (word f (get at-descr-type))))) (word f (get at-method))
+                     (and (and (not bound) (= arg 1)) (= (type-of f) (get builtin-type))) (word f (get at-ml))
+                     :else (: 0 u64))
+        how (if (= method 0) 0 (& (cast i64 (half method (get at-ml-flags))) CALL-FLAGS))]
+    (if (and (!= method 0) (= how (if (= arg 0) NO-ARGUMENTS ONE-ARGUMENT)))
+        (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (p/cast (ptr i8) (word method (get at-ml-meth))))]
+          (go (if bound (load (index p 1)) (word f (get at-m-self))) (if (= arg 0) 0 (load (index p 2)))))
+        (PyObject_Vectorcall f (p/cast u64 (index p first)) (p/ior (p/cast u64 n) (: 0x8000000000000000 u64)) names))))
+(def at-stack-limit (var-static i64 0))
+(const STACK-ROOM 131072)     ; what is left of the machine's stack when no more calls are made from compiled code
+(def descriptor-type (var-static u64 0))
+(def builtin-type (var-static u64 0))
+(def at-descr-type (var-static i64 0))
+(def at-method (var-static i64 0))
+(def at-ml-flags (var-static i64 0))
+(def at-ml-meth (var-static i64 0))
+(def at-ml (var-static i64 0))
+(def at-m-self (var-static i64 0))
+;;; Of a built-in function's flags, how it is called.
+(const CALL-FLAGS (| 1 2 4 8 0x80 0x200))
+(const NO-ARGUMENTS 4)
+(const ONE-ARGUMENT 8)
+(defn begin-builtins! [] (-> void)
+  (set descriptor-type (c-function c"PyMethodDescr_Type"))
+  (set builtin-type (c-function c"PyCFunction_Type"))
+  (set at-descr-type (offset c"PyDescrObject.d_type"))
+  (set at-method (offset c"PyMethodDescrObject.d_method"))
+  (set at-ml-flags (offset c"PyMethodDef.ml_flags"))
+  (set at-ml-meth (offset c"PyMethodDef.ml_meth"))
+  (set at-ml (offset c"PyCFunctionObject.m_ml"))
+  (set at-m-self (offset c"PyCFunctionObject.m_self")))
+(def method-type (var-static u64 0))
+(def at-im-func (var-static i64 0))
+(def at-im-self (var-static i64 0))
+(def at-vectorcall (var-static i64 0))
+(def at-func-code (var-static i64 0))
+(def at-code-flags (var-static i64 0))
+(def python-vectorcall (var-static u64 0))
+(extern _PyFunction_Vectorcall :cc (cc/NativeCc::C) [u64 u64 u64 u64] (-> u64))
+(extern _PyEvalFramePushAndInit :cc (cc/NativeCc::C) [u64 u64 u64 u64 u64 u64 u64] (-> u64))
+(defn begin-calls! [] (-> void)
+  (set at-stack-limit (offset c"_PyThreadStateImpl.c_stack_soft_limit"))
+  (set method-type (c-function c"PyMethod_Type"))
+  (set at-im-func (offset c"PyMethodObject.im_func"))
+  (set at-im-self (offset c"PyMethodObject.im_self"))
+  (set at-vectorcall (offset c"PyFunctionObject.vectorcall"))
+  (set at-func-code (offset c"PyFunctionObject.func_code"))
+  (set at-func-globals (offset c"PyFunctionObject.func_globals"))
+  (set at-func-builtins (offset c"PyFunctionObject.func_builtins"))
+  (set at-func-version (offset c"PyFunctionObject.func_version"))
+  (set at-func-defaults (offset c"PyFunctionObject.func_defaults"))
+  (set at-func-closure (offset c"PyFunctionObject.func_closure"))
+  (set at-code-flags (offset c"PyCodeObject.co_flags"))
+  (set python-vectorcall (c-function c"_PyFunction_Vectorcall")))
+(const OPTIMIZED 1)           ; of a code object's flags: its variables are in its frame
+(const VARIADIC 12)           ; it takes any number of arguments, or of named ones
+(const SUSPENDS (| 32 128 256 512))
+;;; A function whose call does no more than run its code in a frame, and may do so here.
+(defn simple-function? [(f u64)] (-> bool)
+  (and (and (= (type-of f) (.function-type (objects))) (= (word f (get at-vectorcall)) (get python-vectorcall)))
+       (let [code (word f (get at-func-code)) info (code-info code)]
+         (simple-code? info))))
+(defn simple-code? [(info abi/CodeInfo)] (-> bool)
+  (and (= (& (cast i64 (.flags info)) (| OPTIMIZED (| VARIADIC SUSPENDS))) OPTIMIZED) (= (.kwonlyargcount info) (: 0 i32))))
+(defn python-function? [(ts u64) (f u64)] (-> bool)
+  (and (and (= (type-of f) (.function-type (objects))) (= (word f (get at-vectorcall)) (get python-vectorcall)))
+       (and (= (& (cast i64 (half (word f (get at-func-code)) (get at-code-flags))) (| OPTIMIZED SUSPENDS)) OPTIMIZED)
+            (and (> (half ts (get at-recursion)) (: 1 i32))
+                 (let [go (p/cast (fnptr (cc/NativeCc::C) [u64] i32) (p/cast (ptr i8) (.eval-frame-hooked (host))))] (= (go ts) (: 0 i32)))))))
+;;; What a function does before the place where its calls enter: what it closes over is put in its
+;;; variables, and those that others close over are put in cells. False, and nothing done, if that is not all.
+(defn look-before! [(fun (ptr Fn))] (-> void)
+  (let [(mut pc) 0 (mut most) BEFORE-NOTHING]
+    (while (< pc (.begin fun))
+      (let [i (decode (.code fun) pc) o (cast i64 (.base i))]
+        (cond (or (= o op/COPY-FREE-VARS) (= o op/MAKE-CELL)) (set! most (max most BEFORE-CELLS))
+              (not (or (= o op/RESUME) (= o op/NOP))) (set! most BEFORE-MORE))
+        (set! pc (cast i64 (.next i)))))
+    (set! (.before fun) most)))
+(defn prologue! [(fun (ptr Fn)) (f u64) (frame u64)] (-> bool)
+  (cond (= (.before fun) BEFORE-NOTHING) true
+        (!= (.before fun) BEFORE-CELLS) false
+        :else
+    (let [(mut pc) 0]
+      (while (< pc (.begin fun))
+        (let [i (decode (.code fun) pc) o (cast i64 (.base i)) arg (cast i64 (.oparg i))]
+          (cond (= o op/COPY-FREE-VARS)
+                  (let [cells (word f (get at-func-closure)) first (- (cast i64 (.nlocalsplus (.info fun))) arg)]
+                    (for [k (range 0 arg)] (store! (slot-of frame (+ first k)) (new-ref (tuple-item cells k)))))
+                (= o op/MAKE-CELL)
+                  (let [was (load (slot-of frame arg)) cell (PyCell_New (if (= was NO-VALUE) 0 (object-of was)))]
+                    (when (= cell 0) (panic "there is no memory for the cell of a variable"))
+                    (store! (slot-of frame arg) (steal-ref cell))
+                    ; The cell has it.
+                    (close-ref was)))
+          (set! pc (cast i64 (.next i)))))
+      true)))
+(defn call-python! [(p (ptr u64)) (ts u64) (where u64) (f u64) (args (ptr u64)) (n i64) (names u64) (named i64)] (-> i64)
+  (let [code (word f (get at-func-code)) fun (function-of code) info (.info fun) frame (frame-for ts where) (mut callee) (: 0 u64)]
+    (if (and (= named 0) (and (= n (cast i64 (.argcount info))) (and (= (.kwonlyargcount info) (: 0 i32)) (= (& (cast i64 (.flags info)) VARIADIC) 0))))
+        (do
+          (set! callee (frame-of-call! ts f code info n frame))
+          (if (= callee 0)
+              (for [i (range 0 n)] (close-ref (load (index args i))))
+              (for [i (range 0 n)] (store! (slot-of callee i) (load (index args i)))))
+          (close-ref (load p)))
+        (set! callee (_PyEvalFramePushAndInit ts (load p) 0 (p/cast u64 args) (cast u64 (- n named)) names frame)))
+    (let [r (run-callee! ts fun f code frame callee)] (if (= r 0) RAISED (do (store! p r) DONE)))))
+;;; A frame for a call of `f`, whose `n` arguments are still to be put there; 0 if there is no memory.
+(defn frame-of-call! [(ts u64) (f u64) (code u64) (info abi/CodeInfo) (n i64) (frame u64)] (-> u64)
+  (let [push (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64 i32 u64] u64) (p/cast (ptr i8) (.frame-push (host))))
+        push-here (p/cast (fnptr (cc/NativeCc::C) [u64 u64 i32 u64] u64) (p/cast (ptr i8) (.frame-push-unchecked (host))))
+        room (p/cast (fnptr (cc/NativeCc::C) [u64 i32] i32) (p/cast (ptr i8) (.has-stack-space (host))))]
+    (if (!= (room ts (.framesize info)) (: 0 i32)) (push-here ts f (cast i32 n) frame) (push ts f code 0 (cast i32 n) frame))))
+;;; Runs it: what it gives back, or 0.
+(defn run-callee! [(ts u64) (fun (ptr Fn)) (f u64) (code u64) (frame u64) (callee u64)] (-> u64)
+  (if (= callee 0)
+      0
+      (let [v (best-of fun tier/START) l (layout)
+            ready (and (and (!= (p/cast i64 v) 0) (= (word ts (cast i64 (.tstate-eval-breaker l))) (word code (cast i64 (.code-instrumentation-version l)))))
+                       (prologue! fun f callee))]
+        (run-frame! ts frame callee (if ready v (p/cast (ptr Version) 0))))))
+;;; What compiled code calls for a function that has no code for that (runtime.coil, DIRECT), with the same:
+;;; it is called in a frame, or has that code from now on, if it is worth it.
+(defn call-cold :cc (cc/NativeCc::C) [(from (ptr u64)) (ts u64)] (-> i64)
+  (let [func (load from) f (object-of func) code (word f (get at-func-code)) fun (function-of code) info (.info fun) n (cast i64 (.argcount info)) direct (direct-code! fun)]
+    (if (!= direct 0)
+        (let [go (p/cast (fnptr (cc/NativeCc::C) [(ptr u64) u64] i64) (p/cast (ptr i8) direct))] (go from ts))
+        (let [args (zeros [u64] (+ n 1)) caller (pending ts)]
+          (for [i (range 0 n)] (store! (index args i) (ref-of-kind (load (index from (+ 1 (* 2 i)))) (cast i64 (load (index from (+ 2 (* 2 i))))))))
+          (let [r (if (python-function? ts f)
+                      (let [frame (current-frame ts) callee (frame-of-call! ts f code info n frame)]
+                        (if (= callee 0)
+                            (for [i (range 0 n)] (close-ref (load (index args i))))
+                            (for [i (range 0 n)] (store! (slot-of callee i) (load (index args i)))))
+                        (close-ref func)
+                        (run-callee! ts fun f code frame callee))
+                      (called-as-any f func args n))]
+            (free-zeros! args)
+            (set! (.gave caller) (if (= r 0) 0 REF))
+            (cast i64 r))))))
+;;; What the host's C code calls a function of ours by (PyCodeObject._co_jit_call): its arguments are the
+;;; caller's still. The code that is called finds a record like that of compiled code that calls it; the frame
+;;; below is the one that is current, or what the last compiled code gets if somebody looks (`bottom-of`).
+(const DECLINED 1)
+(defn call-from-c :cc (cc/NativeCc::C) [(f u64) (args (ptr u64)) (ts u64)] (-> u64)
+  (let [fun (function-of (word f (get at-func-code))) cold (p/cast i64 (get cold-call)) at (if (= (.direct fun) cold) (direct-code! fun) (cast u64 (.direct fun)))]
+    (if (or (= at 0) (< (stack-left ts) STACK-ROOM))
+        DECLINED
+        (let [n (cast i64 (.argcount (.info fun))) (mut record) (zeroed Record) (mut words) (zeroed (array u64 MOST-FROM-C)) below (pending ts) now (current-frame ts)
+              go (p/cast (fnptr (cc/NativeCc::C) [(ptr u64) u64] i64) (p/cast (ptr i8) at))]
+          (if (> (+ 1 (* 2 n)) MOST-FROM-C)
+              DECLINED
+              (do
+                (set! (.prev record) (p/cast u64 below))
+                (set! (.made record) (cast i32 WRITTEN))
+                (set! (.thread record) ts)
+                (set! (.frame record) (if (and (!= (p/cast i64 below) 0) (= (bottom-of below) now)) 0 now))
+                (set! (index words 0) (p/ior f 1))
+                (for [i (range 0 n)]
+                  (set! (index words (+ 1 (* 2 i))) (p/ior (load (index args i)) 1))
+                  (set! (index words (+ 2 (* 2 i))) REF))
+                (set-word! ts (get at-pending) (p/cast u64 (p/cast (ptr Record) (mut record))))
+                (let [r (go (p/cast (ptr u64) (mut words)) ts) kind (.gave record)]
+                  (set-word! ts (get at-pending) (p/cast u64 below))
+                  (if (= kind 0) 0 (object-of (ref-of-kind (cast u64 r) kind))))))))))
+(const MOST-FROM-C 33)
+(defn stack-left [(ts u64)] (-> i64) (let [(mut here) 0] (- (p/cast i64 (p/cast (ptr i64) (mut here))) (cast i64 (word ts (get at-stack-limit))))))
+(defn called-as-any [(f u64) (func u64) (args (ptr u64)) (n i64)] (-> u64)
+  (let [objects (zeros [u64] (+ n 1))]
+    (for [i (range 0 n)] (store! (index objects i) (object-of (load (index args i)))))
+    (let [o (PyObject_Vectorcall f (p/cast u64 objects) (cast u64 n) 0)]
+      (for [i (range 0 n)] (close-ref (load (index args i))))
+      (close-ref func)
+      (free-zeros! objects)
+      (if (= o 0) 0 (steal-ref o)))))
+;;; `w`, a value of that kind, as a reference; a reference stays what it is.
+(defn ref-of-kind [(w u64) (kind i64)] (-> u64)
+  (cond (= kind INT) (of-int (cast i64 w)) (= kind FLOAT) (of-float (float-from w)) (= kind TRUTH) (of-truth w) (= kind REF) w (= kind ABSENT) NO-VALUE
+        :else (panic "a function is called with a value of no kind: {}" kind)))
+(defn direct-code! [(fun (ptr Fn))] (-> u64)
+  (let [t (get the-tiers) f (.tier fun)]
+    (if (or (> (get tiers-busy) 0) (or (tier/none? (tier/at-place (.better f) tier/START)) (not (tier/can-ask? t f))))
+        0
+        (do
+          (set looked-at 0)
+          (begin-tiers!)
+          (let [at (tier/used! t f DIRECT)]
+            (end-tiers!)
+            (let-go!)
+            (if (or (= at 0) (tier/none? (tier/at-place (.better f) DIRECT)))
+                0
+                (do (set! (.direct fun) (cast i64 at)) at)))))))
+
+;;; callable, nothing, a tuple, a dict or no value -> the result
+(defn call-ex :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (if (or (!= (type-of (arg-of p 2)) (.tuple-type (objects))) (!= (_Py_ReachedRecursionLimitWithMargin ts (: 2 i32)) (: 0 i32)))
+      ASK
+      (gives! p (PyObject_Call (arg-of p 0) (arg-of p 2) (arg-of p 3)))))
+;;; `arg` items -> a tuple
+(defn build-tuple :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (do (dup-all! p arg) (built! p arg (_PyTuple_FromStackRefStealOnSuccess (p/cast u64 p) (cast u64 arg)))))
+;;; `arg` items -> a list
+(defn build-list :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (do (dup-all! p arg) (built! p arg (_PyList_FromStackRefStealOnSuccess (p/cast u64 p) (cast u64 arg)))))
+;;; `arg` keys, each with its value -> a dict
+(defn build-map :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (do (dup-all! p (* 2 arg)) (gives! p (_Py_BuildMap_StackRefSteal (p/cast u64 p) (cast i32 arg)))))
+;;; `arg` strings -> all in one
+(defn build-string :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (do (dup-all! p arg) (gives! p (_Py_BuildString_StackRefSteal (p/cast u64 p) (cast i32 arg)))))
+;;; `arg` items -> a set
+(defn build-set :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [set (PySet_New 0) (mut i) 0]
+    (if (= set 0) RAISED
+      (do (while (and (>= i 0) (< i arg)) (set! i (if (< (PySet_Add set (arg-of p i)) (: 0 i32)) -1 (+ i 1))))
+          (if (< i 0) (do (Py_DecRef set) RAISED) (gives! p set))))))
+;;; list item
+(defn list-append :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (PyList_Append (arg-of p 0) (arg-of p 1))))
+;;; set item
+(defn set-add :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (PySet_Add (arg-of p 0) (arg-of p 1))))
+;;; dict key value
+(defn map-add :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (PyDict_SetItem (arg-of p 0) (arg-of p 1) (arg-of p 2))))
+;;; list iterable
+(defn list-extend :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [from (arg-of p 1) t (type-of from) all (objects)]
+    ; What is no iterable the interpreter complains of.
+    (if (or (= t (.list-type all)) (or (= t (.tuple-type all)) (or (= t (.dict-type all)) (= t (.unicode-type all)))))
+        (if (= (_PyList_Extend (arg-of p 0) from) 0) RAISED DONE)
+        ASK)))
+;;; set iterable
+(defn set-update :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (_PySet_Update (arg-of p 0) (arg-of p 1))))
+;;; dict mapping
+(defn dict-update :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (if (= (type-of (arg-of p 1)) (.dict-type (objects))) (went (PyDict_Update (arg-of p 0) (arg-of p 1))) ASK))
+;;; callable dict mapping
+(defn dict-merge :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [(mut twice) (: 0 u64)]
+    (if (>= (_PyDict_MergeUniq (arg-of p 1) (arg-of p 2) (p/cast u64 (p/cast (ptr u64) (mut twice)))) (: 0 i32)) DONE
+      (do (_PyEval_FormatKwargsError ts (arg-of p 0) (arg-of p 2) twice) (when (!= twice 0) (Py_DecRef twice)) RAISED))))
+;;; value and, if `arg` is 1, how -> text
+(defn format :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (if (and (= arg 0) (= (type-of (arg-of p 0)) (.unicode-type (objects))))
+      (do (store! p (again (load p))) DONE)
+      (gives! p (PyObject_Format (arg-of p 0) (if (= arg 0) 0 (arg-of p 1))))))
+;;; value -> text of it, in one of the ways of a format
+(defn convert :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64] u64) (entry (get pyeval-conversionfuncs-at) arg 8))] (gives! p (go (arg-of p 0)))))
+;;; x -> what function `arg` makes of it
+(defn intrinsic-1 :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (entry (get pyintrinsics-unaryfunctions-at) arg 16))] (gives! p (go ts (arg-of p 0)))))
+;;; x y
+(defn intrinsic-2 :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64] u64) (entry (get pyintrinsics-binaryfunctions-at) arg 16))] (gives! p (go ts (arg-of p 0) (arg-of p 1)))))
+;;; code -> a function
+(defn make-function :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [code (arg-of p 0) f (PyFunction_New code (globals-of frame))]
+    (if (= f 0) RAISED (do (_PyFunction_SetVersion f (cast i32 (code-version code))) (gives! p f)))))
+;;; attribute function
+(defn set-function-attribute :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [at (cast i64 (word (get py-functionattributeoffsets-at) (* 8 arg)))]
+    (set-word! (arg-of p 1) at (object-counted (load p)))
+    DONE))
+;;; value cell -> what the cell had
+(defn store-deref :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [cell (arg-of p 1) old (word cell (get at-cell))]
+    (set-word! cell (get at-cell) (object-counted (load p)))
+    (store! p (if (= old 0) NO-VALUE (mine old)))
+    DONE))
+;;; level, names -> a module
+(defn import-name :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (gives! p (_PyEval_ImportName ts (builtins-of frame) (globals-of frame) (locals-of frame) name (arg-of p 1) (arg-of p 0))))
+;;; -> what `name` is
+(defn load-name :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (gives! p (_PyEval_LoadName ts (frame-for ts frame) name)))
+;;; value
+(defn store-name :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (went (_PyEval_StoreName ts (load p) name (locals-of frame))))
+;;; value, or no value to delete the name; that there is none the interpreter finds, and raises
+(defn store-global :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (if (= (load p) NO-VALUE)
+      (let [how (cast i64 (PyDict_Pop (globals-of frame) name 0))] (cond (< how 0) RAISED (= how 0) ASK :else DONE))
+      (went (PyDict_SetItem (globals-of frame) name (arg-of p 0)))))
+;;; x -> nothing; how long it is is the result
+(defn length :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [n (p/cast i64 (PyObject_Length (arg-of p 0)))] (if (< n 0) RAISED n)))
+;;; subject keys -> their values or None
+(defn match-keys :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (gives! p (_PyEval_MatchKeys ts (arg-of p 0) (arg-of p 1))))
+;;; subject type names -> attributes or None
+(defn match-class :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [o (_PyEval_MatchClass ts (arg-of p 0) (arg-of p 1) (cast u64 arg) (arg-of p 2))]
+    (cond (!= o 0) (gives! p o) (!= (PyErr_Occurred) 0) RAISED :else (do (store! p (p/ior (.none (objects)) 1)) DONE))))
+;;; owner -> method, and the owner if that wants it
+(defn load-special :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (do (store! (index p 1) (again (load p)))
+    (store! p NO-VALUE)
+    (let [how (_PyObject_LookupSpecialMethod (word (get py-specialmethods-at) (* 24 arg)) (p/cast u64 p) (p/cast u64 (index p 1)))]
+      (cond (> how (: 0 i32)) DONE
+            :else (do (when (!= (load (index p 1)) NO-VALUE) (close-ref (load (index p 1)))) (if (= how (: 0 i32)) ASK RAISED))))))
+;;; super class self -> attribute, and self if that wants it
+(defn load-super :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [class (arg-of p 1) self (arg-of p 2) (mut found) (: 0 i32)]
+    (if (not (and (= (arg-of p 0) (get super-type)) (!= (& (cast i64 (load (at [u32] (type-of class) (cast i64 (.type-tp-flags (layout)))))) TYPE-SUBCLASS) 0)))
+        ASK
+        (let [plainly (= (word (type-of self) (get at-getattro)) (get generic-getattr))
+              o (_PySuper_Lookup class self name (if (and plainly (= arg 1)) (p/cast u64 (p/cast (ptr i32) (mut found))) 0))]
+          (if (= o 0) RAISED
+            (do (store! (index p 1) (if (= found (: 0 i32)) NO-VALUE (again (load (index p 2))))) (store! p (mine o)) DONE))))))
+;;; text more -> both; the first is given up
+(defn append-text :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64)
+  (let [(mut o) (object-counted (load p)) more (arg-of p 1)]
+    ; The caller's own, which nothing else counts, may grow where it is.
+    (close-ref (load p))
+    (PyUnicode_Append (p/cast u64 (p/cast (ptr u64) (mut o))) more)
+    (gives! p o)))
+
+;;; what a variable has, or nothing -> a cell with it
+(extern PyCell_New :cc (cc/NativeCc::C) [u64] (-> u64))
+(defn make-cell :cc (cc/NativeCc::C) [(p (ptr u64)) (ts u64) (frame u64) (arg i64) (name u64)] (-> i64) (gives! p (PyCell_New (arg-of p 0))))
+
+;;; ---- what first code sees ---------------------------------------------------------------------------------
+(defn sort-of [(ref u64)] (-> i64)
+  (if (or (= ref NO-VALUE) (= (p/iand ref (: 3 u64)) 3))
+      SAW-OTHER
+      (let [o (object-of ref) t (type-of o) all (objects)]
+        (cond (= t (.long-type all)) (if (< (cast i64 (word o (cast i64 (.long-lv-tag (layout))))) 24) SAW-INT SAW-LONG)
+              (= t (.float-type all)) SAW-FLOAT
+              (= t (.bool-type all)) SAW-TRUTH
+              :else SAW-OTHER))))
+(defn one-of! [(all (ptr u32)) (n u32) (site (ptr Site))] (-> void)
+  (let [(mut i) 0]
+    (while (and (< i KINDS) (and (!= (load (index all i)) (: 0 u32)) (!= (load (index all i)) n))) (set! i (+ i 1)))
+    (if (or (= i KINDS) (= n (: 0 u32))) (set! (.many site) 1) (store! (index all i) n))))
+(defn kind! [(site (ptr Site)) (ref u64)] (-> void)
+  (when (and (!= ref NO-VALUE) (!= (p/iand ref (: 3 u64)) 3))
+    (one-of! (p/cast (ptr u32) (field site kinds)) (load (at [u32] (type-of (object-of ref)) (cast i64 (.type-tp-version-tag (layout))))) site)))
+(defn note :cc (cc/NativeCc::C) [(p (ptr u64)) (site (ptr Site)) (how i64)] (-> void)
+  (cond (= how 0)
+          (do (set! (.left site) (| (.left site) (sort-of (load p))))
+              (set! (.right site) (| (.right site) (sort-of (load (index p 1)))))
+              (kind! site (load p)))
+        (= how 2)
+          (let [f (object-of (load p))]
+            (if (= (type-of f) (.function-type (objects)))
+                (one-of! (p/cast (ptr u32) (field site callees)) (load (at [u32] f (get at-func-version))) site)
+                (kind! site (load p))))
+        (= how 3) (kind! site (load (index p 1)))
+        :else (do (set! (.left site) (| (.left site) (sort-of (load p)))) (kind! site (load p)))))

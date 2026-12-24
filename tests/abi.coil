@@ -1,0 +1,3 @@
+(module abitest)
+(import "py.abi" :as abi)
+(defn main [] (-> i64) (println "{}" (abi/as-in-c?)) 0)

@@ -1,0 +1,477 @@
+;;; A function while it is compiled: what is in its variables and on its stack, who counts it, and how
+;;; it gets out of the code.
+;;;
+;;; What is known of a value is a Val. A whole number, a floating point one and a truth value are there
+;;; as themselves; a reference is as the interpreter has it (host.coil). Where ways of different types
+;;; meet a value is MIXED: it has its kind beside it, and nothing is made an object for that. A variable
+;;; that nobody reads again still has its value, for whoever looks at the frame, so this is common.
+;;;
+;;; Counting: a place OWNS its reference, or has it from variable `of`, which does, or (`of` is -1) it
+;;; is a constant. What an instruction has no more use for is let go when it is done (`later!`), so that
+;;; whatever runs then finds the function between two instructions.
+(module py.values)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "native.cir" :as cir)
+(import "native.cir-maps" :as cir-maps)
+(import "native.cir-ops" :as cop)
+(import "native-backend.jit.states" :as states)
+(import "py.abi" :as abi)
+(import "py.host" :use *)
+(import "py.runtime" :use *)
+(import "py.build" :use *)
+(import "py.opcodes" :as op)
+
+;;; Types are the kinds of runtime.coil, and
+(const NOTHING 0)             ; not known yet: nothing came
+(const OWNED 0)
+(const BORROWED 1)
+;;; `v` is the value; `a` the kind of a MIXED one; `a`, `b`, `c` of a RANGE what is next, how many are
+;;; left and the step. `cls` is the type of what a reference is to, or 0; `known` the object itself.
+(defstruct Val [(type i64) (v u32) (a u32) (b u32) (c u32) (own i64) (of i64) (cls u64) (known u64)
+   (lent bool)])               ; whoever is called with it may have it uncounted: the variable outlives the call
+(defn plain [(t i64) (v u32)] (-> Val)
+  (Val :type t :v v :a (cir/none) :b (cir/none) :c (cir/none) :own OWNED :of -1 :cls 0 :known 0 :lent false))
+(defn reference [(v u32) (own i64)] (-> Val) (let [(mut x) (plain REF v)] (set! (.own x) own) x))
+(defn mixed [(v u32) (kind u32)] (-> Val) (let [(mut x) (plain MIXED v)] (set! (.a x) kind) x))
+(defn constant [(o u64)] (-> Val)
+  (let [(mut x) (plain REF (cir/none))] (set! (.own x) BORROWED) (set! (.known x) o) (set! (.cls x) (type-of o)) x))
+(defn known? [(x Val)] (-> bool) (!= (.known x) 0))
+(defn number? [(x Val)] (-> bool) (or (= (.type x) INT) (or (= (.type x) FLOAT) (= (.type x) TRUTH))))
+
+;;; What all ways to a block have in one of its places.
+(defstruct Cell [(type i64) (cls u64) (known u64)])
+(defn cell-of [(x Val)] (-> Cell) (Cell :type (.type x) :cls (.cls x) :known (.known x)))
+(defn same-cell? [(x Cell) (y Cell)] (-> bool) (and (= (.type x) (.type y)) (and (= (.cls x) (.cls y)) (= (.known x) (.known y)))))
+(defn meet [(x Cell) (y Cell)] (-> Cell)
+  (cond (= (.type x) NOTHING) y
+        (= (.type y) NOTHING) x
+        (or (= (.type x) (.type y)) (and (or (= (.type x) REF) (= (.type x) RANGE)) (or (= (.type y) REF) (= (.type y) RANGE))))
+          (Cell :type (if (= (.type x) (.type y)) (.type x) REF) :cls (if (= (.cls x) (.cls y)) (.cls x) 0) :known (if (= (.known x) (.known y)) (.known x) 0))
+        :else (Cell :type MIXED :cls 0 :known 0)))
+
+;;; A way to a block that comes later.
+(defstruct Way [(block u32) (vals (ptr Val)) (next i64)])
+
+(const LANES 5)               ; the variables of a place: one for each word of a Val, and one for a FLOAT
+(const NEVER-TRUST 1000)
+(defstruct Scope
+  [(fn (ptr Fn)) (code u64) (locals i64) (most i64) (size i64)
+   (number (ptr i32)) (starts (ArrayList i64))         ; the blocks: of each instruction, and the instruction of each
+   (loops (ptr u8)) (heights (ptr i32))                ; whether a block is come to from further on; how much is on the stack
+   (back (ptr Cell)) (found (ptr Cell))                ; what comes from further on: by the last pass, by this one
+   (reached (ptr u8)) (reaches (ptr u8))               ;   and whether anything does
+   (types (ptr Cell)) (blocks (ArrayList u32))         ; what a block that was begun has
+   (firsts (ArrayList i64)) (ways (ArrayList Way))
+   (lanes (ArrayList u32))
+   (vals (ArrayList Val)) (height i64)
+   (closing (ArrayList Val))                           ; what is to be let go when the instruction is done
+   (forcing bool)
+   (first bool)                                        ; first code: it takes nothing for granted, and says what it sees
+   ; In place of a call: whose, where, how much is left below it on that one's stack; and what is called.
+   (outer (ptr Scope)) (call-pc i64) (func Val)
+   (gives (ArrayList Way))                             ; what it gives back, and from where
+   (kids (ArrayList (ptr Scope)))                      ; those in place of its calls, kept from pass to pass
+   (exit u32) (exit-pc i64) (exit-stamp i64) (stamp i64)])
+
+(defn inner? [(s (ptr Scope))] (-> bool) (!= (p/cast i64 (.outer s)) 0))
+;;; Whether it is the function that a frame is of: not one in place of a call, nor one that was called directly.
+(defn framed? [(b (ptr Build)) (s (ptr Scope))] (-> bool) (not (or (inner? s) (.direct b))))
+(defn depth-in-calls [(s (ptr Scope))] (-> i64) (if (inner? s) (+ 1 (depth-in-calls (.outer s))) 0))
+(defn cell-at [(s (ptr Scope)) (n i64) (k i64)] (-> i64) (+ (* n (.most s)) k))
+(defn block-of [(s (ptr Scope)) (pc i64)] (-> i64) (cast i64 (load (index (.number s) pc))))
+(defn stopped [(s (ptr Scope)) (pc i64)] (-> i64) (if (.first s) NEVER-TRUST (cast i64 (load (index (.stops (.fn s)) pc)))))
+(defn all-places [(s (ptr Scope))] (-> i64) (+ (.locals s) (.height s)))
+(defn on-stack [(s (ptr Scope)) (down i64)] (-> i64) (- (- (all-places s) 1) down))
+(defn changed! [(s (ptr Scope))] (-> void) (set! (.stamp s) (+ (.stamp s) 1)))
+(defn val-at [(s (ptr Scope)) (k i64)] (-> Val) (get (.vals s) k))
+(defn put! [(s (ptr Scope)) (k i64) (x Val)] (-> void) (changed! s) (set! (field s vals) k x))
+(defn push-val! [(s (ptr Scope)) (x Val)] (-> void)
+  (when (>= (all-places s) (.most s)) (panic "a function has more on its stack than it says"))
+  (set! (.height s) (+ (.height s) 1))
+  (put! s (on-stack s 0) x))
+(defn top [(s (ptr Scope)) (down i64)] (-> Val) (val-at s (on-stack s down)))
+(defn pop-val! [(s (ptr Scope))] (-> Val)
+  (let [x (top s 0)] (changed! s) (set! (.height s) (- (.height s) 1)) x))
+(defn may-count? [(x Val)] (-> bool) (and (= (.own x) OWNED) (or (= (.type x) REF) (or (= (.type x) MIXED) (= (.type x) RANGE)))))
+(defn later! [(s (ptr Scope)) (x Val)] (-> void) (when (may-count? x) (do (changed! s) (push! (field s closing) x))))
+(defn drop! [(s (ptr Scope))] (-> void) (later! s (pop-val! s)))
+
+;;; ---- what a call shows -----------------------------------------------------------------------------
+(defn bits-in [(b (ptr Build)) (x Val)] (-> u32) (if (known? x) (const! b (cast i64 (p/ior (.known x) 1))) (.v x)))
+(defn show-val! [(b (ptr Build)) (shown (mut (ArrayList u32))) (x Val) (more i64)] (-> void)
+  (let [own (if (and (= (.own x) BORROWED) (or (= (.type x) REF) (= (.type x) MIXED))) LENT 0)
+        t (.type x)]
+    (when (= t NOTHING) (panic "a value is shown that nothing is known of"))
+    (states/value! (field (.tier (.version b)) states) (cast u32 (| t (| own more))))
+    (push! (mut shown) (cond (= t ABSENT) (const! b (cast i64 NO-VALUE)) (= t REF) (bits-in b x) :else (.v x)))
+    (when (or (= t MIXED) (= t RANGE)) (do (states/value! (field (.tier (.version b)) states) (: 0 u32)) (push! (mut shown) (.a x))))
+    (when (= t RANGE)
+      (for [y [(.b x) (.c x)]] (do (states/value! (field (.tier (.version b)) states) (: 0 u32)) (push! (mut shown) y))))))
+;;; A call that shows all of the function, at instruction `pc`, and of those it is in place of a call in.
+;;; Its number is what the runtime finds it by.
+(defn showing! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (symbol u32) (args (slice u32))] (-> u32) (showing-to! b s pc symbol (cir/none) args))
+(defn showing-to! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (symbol u32) (to u32) (args (slice u32))] (-> u32)
+  (let [(mut shown) (ArrayList::new [u32] (malloc-allocator))
+        all (field (.tier (.version b)) states)
+        from (len (.activations all))]
+    (show-scope! b s pc (mut shown))
+    (let [r (call-to! b symbol to args (slice shown))]
+      (cir-maps/site! (.maps b) r)
+      (states/described! all (cast u32 (- (len (.sites (.maps b))) 1)) from)
+      (free! (mut shown))
+      r)))
+(defn show-scope! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (shown (mut (ArrayList u32)))] (-> void)
+  (when (inner? s) (show-scope! b (.outer s) (.call-pc s) (mut shown)))
+  (states/activation! (field (.tier (.version b)) states) (p/cast u64 (.fn s)) pc)
+  (when (not (framed? b s)) (show-val! b (mut shown) (.func s) 0))
+  (for [k (range 0 (all-places s))] (show-val! b (mut shown) (val-at s k) 0))
+  (for [x (.closing s)] (show-val! b (mut shown) x GONE)))
+;;; What tells the functions of general.coil whose instruction they do.
+(defn where! [(b (ptr Build)) (s (ptr Scope))] (-> u32)
+  (if (framed? b s) (.frame b) (op2 b cop/OP-OR (bits-in b (.func s)) (const! b 1))))
+(defn site-of [(s (ptr Scope)) (pc i64)] (-> (ptr Site)) (index (.sites (.fn s)) pc))
+;;; First code says what the `takes` in the area are, before instruction `pc` is done to them.
+(const NOTE-BOTH 0) (const NOTE-FIRST 1) (const NOTE-CALL 2) (const NOTE-SECOND 3)
+(defn note! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (how i64)] (-> void)
+  (when (and (.first s) (.records b))
+    (do (call! b (.note (.symbols b)) [(.area b) (address! b (site-of s pc)) (const! b how)] []) (do))))
+(defn count-in! [(b (ptr Build)) (at (ptr i64))] (-> void)
+  (let [to (address! b at)] (store-to! b to 0 (op2 b cop/OP-ADD (load! b to 0 NOTES) (const! b 1)) NOTES)))
+(defn unlink! [(b (ptr Build))] (-> void)
+  (when (.records b) (store-to! b (.thread b) (get at-pending) (load! b (.record b) 0 RECORDS) FRAMES)))
+
+;;; The interpreter goes on from `pc`, with everything as it is here.
+(defn leave! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (why i64)] (-> void)
+  (leave-as! b s pc (const! b why)))
+(defn leave-as! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (why u32)] (-> void)
+  (unlink! b)
+  (cir/ret1! (.f b) (showing! b s pc (.leave (.symbols b)) [(address! b (.version b)) (.frame b) why (.thread b) (if (.records b) (.record b) (const! b 0))])))
+;;; Goes on if `c`; if not the interpreter does, from `pc`.
+(defn exit-for! [(b (ptr Build)) (s (ptr Scope)) (pc i64)] (-> u32)
+  (if (and (= (.exit-pc s) pc) (= (.exit-stamp s) (.stamp s)))
+      (.exit s)
+      (let [here (cir/new-block! (.f b)) off (cold! b)]
+        ; The block being filled goes on afterwards: `here` is where, for the caller to be in again.
+        (br! b here)
+        (at! b off)
+        (leave! b s pc LEFT-WRONG)
+        (at! b here)
+        (set! (.exit s) off)
+        (set! (.exit-pc s) pc)
+        (set! (.exit-stamp s) (.stamp s))
+        off)))
+(defn need! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (c u32)] (-> void)
+  (let [off (exit-for! b s pc) on (block! b)]
+    (if! b c on off)
+    (at! b on)))
+
+;;; ---- calls that may look -------------------------------------------------------------------------------
+;;; A call of something that may run anything at all, while the function is at `pc`. Where all is as the
+;;; instruction leaves it comes `settled!`.
+(defn escaping! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (symbol u32) (args (slice u32))] (-> u32)
+  (escapes! b s pc symbol (cir/none) args))
+;;; The same, of what is at the address `to`.
+(defn escaping-to! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (to u32) (args (slice u32))] (-> u32)
+  (escapes! b s pc (cir/none) to args))
+(defn escapes! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (symbol u32) (to u32) (args (slice u32))] (-> u32)
+  (set! (.recorded b) true)
+  (when (.records b)
+    (store-to! b (.record b) (offset-in (field (none-of [Record]) site)) (const! b (len (.sites (.maps b)))) RECORDS)
+    (store-half! b (.record b) (offset-in (field (none-of [Record]) made)) (const! b (if (framed? b s) STALE UNLINKED)) RECORDS))
+  (let [r (showing-to! b s pc symbol to args)]
+    (set! (.wrote b) (cir/none))
+    (when (.records b)
+      (let [w (variable b cop/T-I64) shown (cold! b) on (block! b)
+            made (load-half! b (.record b) (offset-in (field (none-of [Record]) made)) RECORDS true)]
+        (give! b w (const! b 0))
+        (if! b (op2 b cop/OP-AND made (const! b WRITTEN)) shown on)
+        (at! b shown)
+        (give! b w (call! b (.unshow (.symbols b)) [(.record b)] []))
+        (br! b on)
+        (at! b on)
+        (set! (.wrote b) (take b w))))
+    r))
+;;; After such a call, with everything as it is at `next`: if somebody wrote to the function's
+;;; variables the interpreter goes on from there.
+(defn settled! [(b (ptr Build)) (s (ptr Scope)) (next i64)] (-> void)
+  (when (not (none? (.wrote b)))
+    (let [off (cold! b) on (block! b)]
+      (if! b (.wrote b) off on)
+      (at! b off)
+      (leave! b s next (| LEFT-WRITTEN KEPT))
+      (at! b on)
+      (set! (.wrote b) (cir/none)))))
+(defn offset-in [T] [(at (ptr T))] (-> i64) (p/cast i64 at))
+(defn none-of [T] [] (-> (ptr T)) (p/cast (ptr T) 0))
+
+;;; ---- counting --------------------------------------------------------------------------------------------
+(defn count-at [] (-> i64) (cast i64 (.ob-refcnt (layout))))
+(defn untagged [(b (ptr Build)) (v u32)] (-> u32) (op2 b cop/OP-AND v (const! b -2)))
+;;; One more of what `v` is, counted if that is counted at all.
+(defn count-up! [(b (ptr Build)) (v u32)] (-> u32)
+  (let [o (untagged b v) n (load-half! b o (count-at) COUNTS true)
+        r (variable b cop/T-I64) mortal (block! b) not (block! b) on (block! b)]
+    (if! b (compare b cir/P-SGE n (const! b 0)) mortal not)
+    (at! b mortal)
+    (store-half! b o (count-at) (op2 b cop/OP-ADD n (const! b 1)) COUNTS)
+    (give! b r o)
+    (br! b on)
+    (at! b not)
+    (give! b r (op2 b cop/OP-OR o (const! b 1)))
+    (br! b on)
+    (at! b on)
+    (take b r)))
+;;; The same value, counted by whoever has it now.
+(defn owned! [(b (ptr Build)) (x Val)] (-> Val)
+  (let [(mut y) x]
+    (cond
+      (or (= (.own x) OWNED) (not (or (= (.type x) REF) (= (.type x) MIXED)))) (do)
+      (known? x) (do)
+      (= (.type x) REF) (set! (.v y) (count-up! b (.v x)))
+      :else
+        (let [r (variable b cop/T-I64) counts (block! b) on (block! b)]
+          (give! b r (.v x))
+          (if! b (compare b cir/P-EQ (.a x) (const! b REF)) counts on)
+          (at! b counts)
+          (give! b r (count-up! b (.v x)))
+          (br! b on)
+          (at! b on)
+          (set! (.v y) (take b r))))
+    (when (not (known? x)) (do (set! (.own y) OWNED) (set! (.of y) -1)))
+    y))
+;;; Whether letting go of an object of this type can run nothing.
+(defn quiet? [(cls u64)] (-> bool)
+  (let [o (objects)]
+    (or (or (= cls (.long-type o)) (= cls (.float-type o))) (or (= cls (.unicode-type o)) (or (= cls (.range-iter-type o)) (= cls (.bool-type o)))))))
+(defn close! [(b (ptr Build)) (s (ptr Scope)) (v u32) (cls u64) (pc i64) (next i64)] (-> void)
+  (let [counted (block! b) less (block! b) last (cold! b) on (block! b)]
+    (if! b (op2 b cop/OP-AND v (const! b 1)) on counted)
+    (at! b counted)
+    (let [n (load-half! b v (count-at) COUNTS true)]
+      (if! b (compare b cir/P-SGT n (const! b 1)) less last)
+      (at! b less)
+      (store-half! b v (count-at) (op2 b cop/OP-SUB n (const! b 1)) COUNTS)
+      (br! b on))
+    (at! b last)
+    (if (quiet? cls) (do (call! b (.close (.symbols b)) [v] []) (do)) (do (escaping! b s pc (.close (.symbols b)) [v]) (settled! b s next)))
+    (br! b on)
+    (at! b on)))
+;;; Lets go of all that is to be, when instruction `pc` is done and `next` comes.
+(defn close-all! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (next i64)] (-> void)
+  (while (> (len (.closing s)) 0)
+    (let [x (get (.closing s) (- (len (.closing s)) 1))]
+      (pop! (field s closing))
+      (changed! s)
+      (when (not (known? x))
+        (if (= (.type x) MIXED)
+            (let [counts (block! b) on (block! b)]
+              (if! b (compare b cir/P-EQ (.a x) (const! b REF)) counts on)
+              (at! b counts)
+              (close! b s (.v x) (.cls x) pc next)
+              (br! b on)
+              (at! b on))
+            (close! b s (.v x) (.cls x) pc next))))))
+
+;;; ---- one type as another --------------------------------------------------------------------------------------
+(defn type-is [(b (ptr Build)) (o u32) (cls u64)] (-> u32)
+  (compare b cir/P-EQ (load! b o (cast i64 (.ob-type (layout))) FIXED) (const! b (cast i64 cls))))
+(defn if-not! [(b (ptr Build)) (c u32) (off u32)] (-> void) (let [on (block! b)] (if! b c on off) (at! b on)))
+;;; What `v`, a reference to an object of type `cls` if that is known, is as a `t`; else `off` is gone to.
+;;; Whole numbers of up to 60 bits are read; the host has more in more pieces.
+(defn read-as! [(b (ptr Build)) (v u32) (cls u64) (t i64) (off u32)] (-> u32)
+  (let [l (layout) o (objects)]
+    (cond
+      (= t TRUTH)
+        (let [yes (compare b cir/P-EQ v (const! b (cast i64 (p/ior (.true o) 1))))]
+          (if-not! b (op2 b cop/OP-OR yes (compare b cir/P-EQ v (const! b (cast i64 (p/ior (.false o) 1))))) off)
+          yes)
+      (= t FLOAT)
+        (let [x (untagged b v)]
+          (when (!= cls (.float-type o)) (if-not! b (type-is b x (.float-type o)) off))
+          (load-float! b x (cast i64 (.float-ob-fval l)) FIXED))
+      (= t INT)
+        (let [x (untagged b v)]
+          (when (!= cls (.long-type o)) (if-not! b (type-is b x (.long-type o)) off))
+          (let [tag (load! b x (cast i64 (.long-lv-tag l)) FIXED) digits (cast i64 (.long-ob-digit l))
+                r (variable b cop/T-I64) one (block! b) more (cold! b) two (cold! b) on (block! b)]
+            (if! b (compare b cir/P-ULT tag (const! b 16)) one more)
+            (at! b one)
+            (give! b r (load-half! b x digits FIXED false))
+            (br! b on)
+            (at! b more)
+            (if! b (compare b cir/P-ULT tag (const! b 24)) two off)
+            (at! b two)
+            (give! b r (op2 b cop/OP-OR (load-half! b x digits FIXED false) (op2 b cop/OP-SHL (load-half! b x (+ digits 4) FIXED false) (const! b 30))))
+            (br! b on)
+            (at! b on)
+            (op2 b cop/OP-MUL (take b r) (op2 b cop/OP-SUB (const! b 1) (op2 b cop/OP-AND tag (const! b 3))))))
+      :else (panic "a reference is read as what it cannot be: {}" t))))
+(defn can-be? [(x i64) (t i64)] (-> bool)
+  (or (= x t) (and (or (= x REF) (= x MIXED)) (and (!= t ABSENT) (!= t MIXED)))))
+(defn class-of [(t i64)] (-> u64)
+  (cond (= t INT) (.long-type (objects)) (= t FLOAT) (.float-type (objects)) (= t TRUTH) (.bool-type (objects)) (= t RANGE) (.range-iter-type (objects)) :else 0))
+;;; `x` as one of `t`, else `off`. Nothing else is done to it.
+(defn as-type! [(b (ptr Build)) (x Val) (t i64) (off u32)] (-> Val)
+  (cond
+    (= (.type x) t) x
+    ; It cannot be one: a pass may find that of what the one before it forced.
+    (not (can-be? (.type x) t))
+      (let [zero (const! b 0) (mut y) (plain t (if (= t FLOAT) (float-const! b 0) zero))]
+        (if-not! b zero off)
+        (when (= t RANGE) (do (set! (.a y) zero) (set! (.b y) zero) (set! (.c y) zero)))
+        y)
+    (= t RANGE)
+      ; Its iterator is written to while the code has it, so nothing else may.
+      (let [l (layout)]
+        (when (= (.type x) MIXED) (if-not! b (compare b cir/P-EQ (.a x) (const! b REF)) off))
+        (if-not! b (compare b cir/P-EQ (op2 b cop/OP-AND (.v x) (const! b 1)) (const! b 0)) off)
+        (if-not! b (type-is b (.v x) (.range-iter-type (objects))) off)
+        (if-not! b (compare b cir/P-EQ (load-half! b (.v x) (count-at) COUNTS true) (const! b 1)) off)
+        (let [(mut y) (plain RANGE (.v x))]
+          (set! (.a y) (load! b (.v x) (cast i64 (.range-iter-start l)) RANGES))
+          (set! (.b y) (load! b (.v x) (cast i64 (.range-iter-len l)) RANGES))
+          (set! (.c y) (load! b (.v x) (cast i64 (.range-iter-step l)) RANGES))
+          (set! (.cls y) (class-of RANGE))
+          y))
+    (= (.type x) REF) (plain t (read-as! b (bits-in b x) (.cls x) t off))
+    (= t REF)
+      (let [(mut y) x]
+        (if-not! b (compare b cir/P-EQ (.a x) (const! b REF)) off)
+        (set! (.type y) REF)
+        (set! (.a y) (cir/none))
+        y)
+    :else
+      (let [float (= t FLOAT) r (variable b (if float cop/T-F64 cop/T-I64)) direct (block! b) other (block! b) boxed (block! b) on (block! b)]
+        (if! b (compare b cir/P-EQ (.a x) (const! b t)) direct other)
+        (at! b direct)
+        (give! b r (if float (as-double b (.v x)) (.v x)))
+        (br! b on)
+        (at! b other)
+        (if! b (compare b cir/P-EQ (.a x) (const! b REF)) boxed off)
+        (at! b boxed)
+        (give! b r (read-as! b (.v x) 0 t off))
+        (br! b on)
+        (at! b on)
+        (plain t (take b r)))))
+;;; Place `k` as a `t`, which it is from here on, with all that is the same value; the interpreter goes
+;;; on from `pc` if it is none.
+(defn need-type! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (k i64) (t i64)] (-> Val)
+  (let [x (val-at s k)]
+    (if (= (.type x) t)
+        x
+        (let [off (exit-for! b s pc) y (as-type! b x t off)
+              root (if (>= (.of x) 0) (.of x) k) was (val-at s root)]
+          (if (= t REF)
+              (for [i (range 0 (all-places s))]
+                (let [z (val-at s i)]
+                  (when (or (= i root) (= (.of z) root))
+                    (do (set! (.own (elem (field s vals) i)) (.own z)) (set! (.type (elem (field s vals) i)) REF) (set! (.a (elem (field s vals) i)) (cir/none))))))
+              (do
+                (for [i (range 0 (all-places s))]
+                  (when (or (= i root) (= (.of (val-at s i)) root)) (set! (field s vals) i y)))
+                ; The object it was read from has done its work; an iterator still is the range.
+                (when (and (!= t RANGE) (may-count? was))
+                  (let [(mut old) was] (set! (.cls old) (class-of t)) (later! s old)))))
+          (changed! s)
+          (val-at s k)))))
+
+;;; A range as nothing but its iterator again.
+(defn put-back! [(b (ptr Build)) (x Val)] (-> Val)
+  (let [l (layout) (mut y) (reference (.v x) OWNED)]
+    (store-to! b (.v x) (cast i64 (.range-iter-start l)) (.a x) RANGES)
+    (store-to! b (.v x) (cast i64 (.range-iter-len l)) (.b x) RANGES)
+    (store-to! b (.v x) (cast i64 (.range-iter-step l)) (.c x) RANGES)
+    (set! (.cls y) (.cls x))
+    y))
+(defn word-in [(b (ptr Build)) (x Val)] (-> u32)
+  (cond (= (.type x) FLOAT) (as-bits b (.v x)) (= (.type x) REF) (bits-in b x) (= (.type x) ABSENT) (const! b (cast i64 NO-VALUE)) :else (.v x)))
+;;; An owned reference to `x`, an object made for it if there is none.
+(defn as-ref! [(b (ptr Build)) (x Val)] (-> u32)
+  (cond (= (.type x) INT) (call! b (.from-int (.symbols b)) [(.v x)] [])
+        (= (.type x) FLOAT) (call! b (.from-float (.symbols b)) [(as-bits b (.v x))] [])
+        (= (.type x) TRUTH) (select b (.v x) (const! b (cast i64 (p/ior (.true (objects)) 1))) (const! b (cast i64 (p/ior (.false (objects)) 1))))
+        (and (known? x) (immortal? (.known x))) (bits-in b x)
+        (= (.type x) REF)
+          ; One that is not counted may be the caller's, and outlive it.
+          (if (= (.own x) OWNED)
+              (let [r (variable b cop/T-I64) odd (block! b) on (block! b)]
+                (give! b r (.v x))
+                (if! b (op2 b cop/OP-AND (.v x) (const! b 1)) odd on)
+                (at! b odd)
+                (give! b r (count-up! b (.v x)))
+                (br! b on)
+                (at! b on)
+                (take b r))
+              (count-up! b (bits-in b x)))
+        :else (panic "there is no reference to a value of type {}" (.type x))))
+
+;;; ---- by way of the general functions ----------------------------------------------------------------------------
+;;; Place `k` as a reference, an object made for it if it is none, or no value.
+(defn boxed! [(b (ptr Build)) (s (ptr Scope)) (k i64)] (-> u32)
+  (let [x (val-at s k) t (.type x)]
+    (cond (= t ABSENT) (const! b (cast i64 NO-VALUE))
+          (= t REF) (bits-in b x)
+          (= t RANGE) (do (put! s k (put-back! b x)) (.v x))
+          :else
+            (let [(mut y) (reference (if (= t MIXED) (call! b (.from-mixed (.symbols b)) [(word-in b x) (.a x) (const! b (if (and (.lent x) (= (.own x) BORROWED)) 2 (.own x)))] []) (as-ref! b x)) OWNED)]
+              (set! (.cls y) (if (= t MIXED) 0 (class-of t)))
+              (put! s k y)
+              (.v y)))))
+;;; The `i`th of what a call is given, where it finds it.
+(defn needs-room! [(b (ptr Build)) (i i64)] (-> void) (set! (.widest b) (max (.widest b) (+ i 1))))
+(defn pass-in! [(b (ptr Build)) (i i64) (v u32)] (-> void)
+  (needs-room! b i)
+  (store-to! b (.area b) (* 8 i) v AREA))
+;;; Calls the function of general.coil at `address` for the instruction at `pc`, with what is in
+;;; `places`. If it is not done the function is left; else what it says is given back, what it made is
+;;; `result`, and `settled!` is to come.
+(defn general! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (address (fnptr (cc/NativeCc::C) [(ptr u64) u64 u64 i64 u64] i64)) (places (slice i64)) (arg i64) (name u64)] (-> u32)
+  (for [k places] (do (boxed! b s k) (do)))
+  (let [(mut i) 0]
+    (for [k places] (do (when (.records b) (pass-in! b i (boxed! b s k))) (set! i (+ i 1)))))
+  (when (and (get counting) (not (.first (.version b))))
+    (let [o (cast i64 (.opcode (decode (.code s) pc)))] (set! (index (get in-general) o) (+ (load (index (get in-general) o)) 1))
+      (when (get leaving-shown) (eprintln "in general: {} at {}, {}" (.name (.fn s)) pc o))))
+  (let [base (cast i64 (.base (decode (.code s) pc)))]
+    (cond (or (= base op/BINARY-OP) (= base op/COMPARE-OP)) (note! b s pc NOTE-BOTH)
+          (= base op/CALL) (note! b s pc NOTE-CALL)
+          (= base op/STORE-ATTR) (note! b s pc NOTE-SECOND)
+          (or (or (= base op/LOAD-ATTR) (= base op/FOR-ITER)) (or (= base op/TO-BOOL) (= base op/UNPACK-SEQUENCE))) (note! b s pc NOTE-FIRST)))
+  (let [r (escaping! b s pc (symbol-at! b (p/cast u64 (p/cast (ptr i8) address)))
+                     [(if (.records b) (.area b) (const! b 0)) (.thread b) (where! b s) (const! b arg) (const! b (cast i64 name))])
+        wrote (.wrote b) bad (cold! b) on (block! b)]
+    (if! b (compare b cir/P-SLT r (const! b 0)) bad on)
+    (at! b bad)
+    ; -1 and -2 are LEFT-RAISED and LEFT-ASKED.
+    (let [why (op2 b cop/OP-ADD r (const! b 3))]
+      (leave-as! b s pc (if (none? wrote) why (op2 b cop/OP-OR why (op2 b cop/OP-SHL wrote (const! b 3))))))
+    (at! b on)
+    r))
+;;; Calls a function of the host's for the instruction at `pc`, which gives a new object, or `bad` (0 or -1) with
+;;; an exception set. What it is given is what `places` have, whose they still are. As with `general!`,
+;;; `settled!` is to come.
+(defn native! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (symbol u32) (args (slice u32)) (bad i64)] (-> u32)
+  (let [r (escaping! b s pc symbol args)] (raises! b s pc (compare b cir/P-EQ r (const! b bad))) r))
+;;; What was called raised if `c`.
+(defn raises! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (c u32)] (-> void)
+  (let [wrote (.wrote b) raised (cold! b) on (block! b)]
+    (if! b c raised on)
+    (at! b raised)
+    (leave-as! b s pc (if (none? wrote) (const! b LEFT-RAISED) (op2 b cop/OP-OR (const! b LEFT-RAISED) (op2 b cop/OP-SHL wrote (const! b 3)))))
+    (at! b on)))
+;;; A new object as a reference to it: one that nothing counts says so, as in the interpreter (`counted?`).
+(defn made [(b (ptr Build)) (o u32)] (-> Val)
+  (reference (op2 b cop/OP-OR o (op2 b cop/OP-LSHR (load-half! b o (count-at) COUNTS true) (const! b 63))) OWNED))
+;;; Puts the objects that are the `n` on top where a call has them one after another; where that is.
+(defn lined-up! [(b (ptr Build)) (s (ptr Scope)) (n i64)] (-> u32)
+  (for [d (range 0 n)] (do (boxed! b s (on-stack s d)) (do)))
+  (when (.records b)
+    (for [i (range 0 n)] (pass-in! b i (untagged b (boxed! b s (on-stack s (- (- n 1) i)))))))
+  (if (.records b) (.area b) (const! b 0)))
+;;; The `i`th of what such a call made.
+(defn result [(b (ptr Build)) (i i64)] (-> Val)
+  (needs-room! b i)
+  (reference (if (.records b) (load! b (.area b) (* 8 i) AREA) (const! b (cast i64 NO-VALUE))) OWNED))

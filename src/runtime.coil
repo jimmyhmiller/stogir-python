@@ -1,0 +1,592 @@
+;;; What compiled code has beside it as it runs: what was found out about each function, the code
+;;; there is, and the functions that write a frame as the interpreter has it.
+;;;
+;;; Compiled code keeps a function's variables and stack where the machine has them, and the frame is
+;;; out of date meanwhile. It is written in two cases. Where the code is left for the interpreter
+;;; (`leave`), it takes over all there is. And where something that compiled code called reads the
+;;; frames there are, the host asks for it (`materialize`); then the values stay the code's, the frame
+;;; gets references of its own, and they are taken back when the call is over (`unshow`).
+(module py.runtime)
+(import "coil.alloc" :use [malloc-allocator box! destroy])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [var-static])
+(import "native-backend.jit.code" :as code)
+(import "native-backend.jit.maps" :as maps)
+(import "native-backend.jit.states" :as states)
+(import "native-backend.jit.tier" :as tier)
+(import "py.abi" :as abi)
+(import "py.host" :use *)
+
+(extern calloc :cc (cc/NativeCc::C) [i64 i64] (-> (ptr i8)))
+(extern free-memory :cc (cc/NativeCc::C) :as "free" [(ptr i8)] (-> void))
+(defn zeros [T] [(n i64)] (-> (ptr T))
+  (let [at (calloc (max n 1) (sizeof T))]
+    (when (= (p/cast i64 at) 0) (panic "there is no memory for a function's description"))
+    (p/cast (ptr T) at)))
+(defn free-zeros! [T] [(x (ptr T))] (-> void) (free-memory (p/cast (ptr i8) x)))
+
+;;; ---- functions and their code ----------------------------------------------------------------------
+;;; What first code saw at an instruction. `kinds` are the types of what it was done to, by their versions,
+;;; and `callees` the functions it called, by theirs: what is gone is no more found by those.
+(const KINDS 4)
+(defstruct Site
+  [(kinds (array u32 KINDS)) (callees (array u32 KINDS))
+   (left i64) (right i64)     ; bits of SAW-*: what the operands were
+   (many i64)                 ; there were more kinds than that, or more callees
+   (yes i64) (no i64)])       ; which way a branch went
+(const SAW-INT 1) (const SAW-FLOAT 2) (const SAW-TRUTH 4) (const SAW-LONG 8) (const SAW-OTHER 16)
+
+;;; One for each code object that was hot. `version` is the code object's own number, by which another
+;;; at the same address is told from it.
+(defstruct Fn
+  [(code u64) (version u32) (info abi/CodeInfo)
+   (name String)              ; its own copy: this outlives the code object
+   (stops (ptr i32))          ; of each instruction, how often code was left there that took something for granted
+   (sites (ptr Site))         ; of each instruction
+   (depths (ptr i32))         ; how much is on the stack where a loop begins
+   (begin i64)                ; the instruction where its calls enter,
+   (before i64)               ; and what there is to do before that: one of BEFORE-*
+   (globals u64) (builtins u64) ; the dicts that its frames had when it was compiled last
+   (direct i64)               ; what compiled code calls that calls it (general.coil, `call-cold`)
+   (tier (ptr tier/Function))])
+;;; A place of the tiers' besides START and those of loops: code for calls from compiled code. It has no frame
+;;; unless somebody looks: it is given where the function and its arguments are, each a word and the kind of
+;;; it, and gives back a word, whose kind it leaves in the caller's record (`gave`), or 0 there if it raised.
+(const DIRECT -2)
+(const BEFORE-UNKNOWN 0) (const BEFORE-NOTHING 1) (const BEFORE-CELLS 2) (const BEFORE-MORE 3)
+;;; Code of a function, entered at one place: what there is of it besides the tiers' own.
+(defstruct Version
+  [(tier (ptr tier/Version)) (fn (ptr Fn)) (place i64) (first bool)
+   (running i64)
+   (runs i64) (left i64)
+   (by-number (ptr i32))      ; of each mapped call, its place in the table of maps
+   (kept (ArrayList u64))])   ; objects the code names, which live as long as it
+;;; Where the interpreter enters code of a function: which that is changes.
+(defstruct Door [(fn (ptr Fn)) (place i64) (depth i64) (executor u64) (valid bool)])
+(def the-tiers (var-static (ptr tier/Tiers) (p/cast (ptr tier/Tiers) 0)))
+(defn version-in [(v (ptr tier/Version))] (-> (ptr Version)) (p/cast (ptr Version) (.data v)))
+
+;;; What the code of a frame links while it runs, for the host to ask it to write the frame. It
+;;; begins as the host's own (abi/Pending). `made` is 1 when the frame was written. Before, it says that a
+;;; frame may be pushed above, and nothing below is of interest then (4): the frame is there, its contents are
+;;; old (2), or the frames of functions in place of calls are missing, and are linked in when somebody looks (8).
+(defstruct Record
+  [(prev u64) (materialize u64) (made i32) (unused i32)
+   (site i64)                 ; which call is being made
+   (version (ptr Version)) (frame u64) (base u64) (thread u64)
+   (gave i64)                 ; the kind of what a function gave back that was called directly
+   (deep i64) (inner (array u64 DEEPEST))])   ; the frames there are of functions in place of calls, from the outermost
+(const STALE 6)
+(const UNLINKED 12)
+(const DEEPEST 12)            ; how many functions may be in one another
+(const WRITTEN 1)
+
+(def at-jit-data (var-static i64 0))
+(def at-jit-call (var-static i64 0))
+(defn code-version [(code u64)] (-> u32) (load (at [u32] code (get at-code-version))))
+(def at-code-version (var-static i64 0))
+(def at-pending (var-static i64 0))
+(def at-written (var-static i64 0))
+(def at-return-offset (var-static i64 0))
+(def at-current-frame (var-static i64 0))
+(def at-recursion (var-static i64 0))
+(def at-left-type (var-static i64 0))
+(def at-right-type (var-static i64 0))
+(def common-constants (var-static u64 0))
+(def from-int (var-static u64 0))
+(def from-float (var-static u64 0))
+
+(defn named-address [(name (ptr i8))] (-> u64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [(ptr i8)] u64) (p/cast (ptr i8) (.named-address (host)))) at (go name)]
+    (when (= at 0) (panic "the host lacks something that the runtime goes by"))
+    at))
+(defn begin! [] (-> void)
+  (set asked (zeros [i64] 256))
+  (set in-general (zeros [i64] 256))
+  (set back-later (box! (malloc-allocator) (ArrayList u64) (ArrayList::new [u64] (malloc-allocator))))
+  (set to-close (box! (malloc-allocator) (ArrayList u64) (ArrayList::new [u64] (malloc-allocator))))
+  (set at-jit-data (offset c"PyCodeObject._co_jit_data"))
+  (set at-jit-call (offset c"PyCodeObject._co_jit_call"))
+  (set at-code-version (offset c"PyCodeObject.co_version"))
+  (set frame-detached (named-address c"frame_detached"))
+  (set frame-detached-clear (named-address c"frame_detached_clear"))
+  (set at-gen-frame (offset c"PyGenObject.gi_iframe"))
+  (set at-gen-previous (offset c"PyGenObject.gi_exc_state.previous_item"))
+  (set at-gen-state (offset c"PyGenObject.gi_frame_state"))
+  (set at-exc-info (offset c"PyThreadState.exc_info"))
+  (set at-profiled (offset c"PyThreadState.last_profiled_frame"))
+  (set at-gen-kind (offset c"_PyThreadStateImpl.generator_return_kind"))
+  (set init-cleanup (named-address c"_Py_InitCleanup"))
+  (set frame-attach (named-address c"frame_attach"))
+  (set at-pending (cast i64 (.tstate-pending (host))))
+  (set at-written (offset c"PyFrameObject.f_locals_written"))
+  (set at-return-offset (offset c"_PyInterpreterFrame.return_offset"))
+  (set at-current-frame (offset c"PyThreadState.current_frame"))
+  (set at-recursion (offset c"PyThreadState.py_recursion_remaining"))
+  (set at-left-type (offset c"_PyBinaryOpSpecializationDescr.lhs_type"))
+  (set at-right-type (offset c"_PyBinaryOpSpecializationDescr.rhs_type"))
+  (set common-constants
+    (let [go (p/cast (fnptr (cc/NativeCc::C) [(ptr i8)] u64) (p/cast (ptr i8) (.named-address (host)))) at (go c"common_consts")]
+      (when (= at 0) (panic "the host does not say where its common constants are"))
+      at))
+  (set from-int (c-function c"PyLong_FromLongLong"))
+  (set from-float (c-function c"PyFloat_FromDouble")))
+
+(def cold-call (var-static u64 0))
+(defn function-of [(code u64)] (-> (ptr Fn))
+  (if (= code (get init-cleanup))
+      ; It is not to be written to.
+      (do (when (= (p/cast i64 (get init-cleanup-fn)) 0) (set init-cleanup-fn (describe-function code))) (get init-cleanup-fn))
+      (let [was (word code (get at-jit-data))] (if (= was 0) (new-function code) (p/cast (ptr Fn) was)))))
+;;; What the interpreter has a frame of below that of the `__init__` of a class that is called: when that is
+;;; done it goes on from the start of this, which looks at what it gave back, and gives back the new object.
+(def init-cleanup (var-static u64 0))
+(def init-cleanup-fn (var-static (ptr Fn) (p/cast (ptr Fn) 0)))
+;;; Where code goes on after the call at `pc`.
+(defn after-call [(code u64) (pc i64)] (-> i64) (if (= code (get init-cleanup)) 0 (cast i64 (.next (decode code pc)))))
+;;; One that was there before, of a code object that is gone, stays: code of it may.
+(defn new-function [(code u64)] (-> (ptr Fn)) (let [f (describe-function code)] (set-word! code (get at-jit-data) (p/cast u64 f)) f))
+(defn describe-function [(code u64)] (-> (ptr Fn))
+  (let [info (code-info code)
+        f (box! (malloc-allocator) Fn (Fn :code code :version (code-version code) :info info :name (String::copy (malloc-allocator) (cast (slice u8) (text (.qualname info)))) :stops (zeros [i32] (+ (cast i64 (.ncodeunits info)) 1)) :sites (zeros [Site] (+ (cast i64 (.ncodeunits info)) 1)) :depths (zeros [i32] (+ (cast i64 (.ncodeunits info)) 1))
+            :begin 0 :before 0 :globals 0 :builtins 0 :direct (p/cast i64 (get cold-call)) :tier (p/cast (ptr tier/Function) 0)))]
+    (set! (.tier f) (tier/function! (get the-tiers) (p/cast u64 f)))
+    f))
+
+(defn forget-version :cc (cc/NativeCc::C) [(client u64) (t (ptr tier/Version))] (-> void)
+  (let [v (version-in t)]
+    (when (!= (p/cast i64 v) 0)
+      (do
+        (free-zeros! (.by-number v))
+        ; No code of the program may run here.
+        (for [o (.kept v)] (push! (get to-close) o))
+        (free! (field v kept))
+        (destroy [Version] (malloc-allocator) v)))))
+(def to-close (var-static (ptr (ArrayList u64)) (p/cast (ptr (ArrayList u64)) 0)))
+;;; What was given up and nothing runs in goes, and what only that kept.
+(defn let-go! [] (-> void)
+  (let [t (get the-tiers)]
+    (when (> (len (.given-up t)) 0)
+      (do
+        ; Nothing counts who is in code that is called directly, so that stays.
+        (for [v (.given-up t)] (when (or (> (.running (version-in v)) 0) (direct? (version-in v))) (tier/seen! v)))
+        (tier/release! t)
+        (while (> (len (load (get to-close))) 0)
+          (let [x (get (load (get to-close)) (- (len (load (get to-close))) 1))] (pop! (get to-close)) (close-ref x)))))))
+
+;;; Where in the table each mapped call is, by its number. One that is in the code twice has all in the
+;;; same places (maps/read!), so either does.
+(defn number-calls! [(v (ptr Version))] (-> void)
+  (let [n (len (.starts (.states (.tier v)))) out (zeros [i32] n)]
+    (for [i (range 0 n)] (store! (index out i) (: -1 i32)))
+    (for [i (range 0 (len (.sites (.table (.made (.tier v))))))]
+      (store! (index out (cast i64 (.site (get (.sites (.table (.made (.tier v)))) i)))) (cast i32 i)))
+    (set! (.by-number v) out)))
+
+;;; ---- values -------------------------------------------------------------------------------------------
+;;; How a value is there that a call shows, or that code has where it is not known before (compile.coil,
+;;; MIXED). The first are what types are too.
+(const ABSENT 1)              ; no value
+(const INT 2)                 ; 64 bits of a whole number
+(const FLOAT 3)               ; the bits of a floating point one
+(const TRUTH 4)               ; 1 or 0
+(const REF 5)                 ; a reference that is the code's
+(const MIXED 6)               ; one of those, and the next value says which
+(const RANGE 7)               ; what a loop over a range has: the iterator, then what is next, how many are left and the step
+;;; Added to one: it is in none of the function's places, but the code has to let go of it;
+(const GONE 16)
+;;; if it is a reference, something else counts it.
+(const LENT 32)
+
+(defn of-int [(n i64)] (-> u64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [i64] u64) (p/cast (ptr i8) (get from-int))) o (go n)]
+    (when (= o 0) (panic "there is no memory for a number that a frame has"))
+    (steal-ref o)))
+(defn of-float [(x f64)] (-> u64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [f64] u64) (p/cast (ptr i8) (get from-float))) o (go x)]
+    (when (= o 0) (panic "there is no memory for a number that a frame has"))
+    (steal-ref o)))
+(defn float-from [(bits u64)] (-> f64) (let [(mut b) bits] (load (p/cast (ptr f64) (mut b)))))
+(defn of-truth [(x u64)] (-> u64) (p/ior (if (= x 0) (.false (objects)) (.true (objects))) (: 1 u64)))
+;;; One more of what `ref` is, counted. A number that the interpreter keeps in a reference (its
+;;; tag is 3) counts nothing.
+(defn again [(ref u64)] (-> u64) (if (or (= ref NO-VALUE) (= (p/iand ref (: 3 u64)) 3)) ref (new-ref (object-of ref))))
+
+;;; Reads the values that a call shows one after another.
+;;; `boxes` are the objects made for floating point numbers and larger whole ones, with their kinds and
+;;; bits: a number that is in two places is one object.
+(defstruct Reader [(version (ptr Version)) (frame code/Frame) (place i64) (kind i64) (boxes (ptr (ArrayList u64)))])
+(defn box-once! [(r (mut Reader)) (kind i64) (w u64)] (-> u64)
+  (let [all (.boxes r) (mut found) (: 0 u64) (mut i) 0]
+    (while (< i (len (load all)))
+      (when (and (= (get (load all) i) (cast u64 kind)) (= (get (load all) (+ i 1)) w)) (set! found (get (load all) (+ i 2))))
+      (set! i (+ i 3)))
+    (if (!= found 0)
+        (again found)
+        (let [o (if (= kind INT) (of-int (cast i64 w)) (of-float (float-from w)))]
+          (push! all (cast u64 kind)) (push! all w) (push! all o)
+          o))))
+(defn next-word! [(r (mut Reader))] (-> u64)
+  (let [w (states/value-in (.frame r) (get (.places (.table (.made (.tier (.version r))))) (.place r)))]
+    (set! (.place r) (+ (.place r) 1))
+    (set! (.kind r) (+ (.kind r) 1))
+    w))
+(defn kind-here [(r Reader)] (-> i64) (cast i64 (get (.kinds (.states (.tier (.version r)))) (.kind r))))
+;;; The next as a reference: the code's own if `taken`, else another.
+(defn next-ref! [(r (mut Reader)) (taken bool)] (-> u64)
+  (let [said (kind-here r) w (next-word! (mut r)) kind (if (= (& said 15) MIXED) (cast i64 (next-word! (mut r))) (& said 15))
+        mine (and taken (= (& said LENT) 0))]
+    (cond (= kind ABSENT) NO-VALUE
+          (or (= kind INT) (= kind FLOAT)) (box-once! (mut r) kind w)
+          (= kind TRUTH) (of-truth w)
+          (= kind REF) (if mine w (again w))
+          (= kind RANGE)
+            (let [l (layout) o (object-of w)]
+              (set-word! o (cast i64 (.range-iter-start l)) (next-word! (mut r)))
+              (set-word! o (cast i64 (.range-iter-len l)) (next-word! (mut r)))
+              (set-word! o (cast i64 (.range-iter-step l)) (next-word! (mut r)))
+              (if mine w (again w)))
+          :else (panic "a value that compiled code shows is of no kind there is: {}" kind))))
+
+(defn slot-of [(frame u64) (k i64)] (-> (ptr u64)) (at [u64] frame (+ (cast i64 (.frame-localsplus (layout))) (* 8 k))))
+;;; The function's variables and stack into its frame, and those of each function in place of a call into
+;;; one of its own, which is made if `r` has none: the innermost goes on from where that is.
+(defn write-frames! [(v (ptr Version)) (base u64) (site maps/Site) (outermost u64) (ts u64) (taken bool) (r (ptr Record))] (-> void)
+  (let [n (states/depth-of (field (.tier v) states) site) recorded (!= (p/cast i64 r) 0) direct (direct? v)
+        root (cond (not direct) outermost recorded (bottom-of (p/cast (ptr Record) (.prev r))) :else (current-frame ts))
+        (mut boxes) (ArrayList::new [u64] (malloc-allocator))
+        (mut r-at) (Reader :version v :frame (code/Frame :base base :at 0) :place (cast i64 (.place site)) :kind (.first (states/activation (field (.tier v) states) site 0)) :boxes (p/cast (ptr (ArrayList u64)) (mut boxes)))
+        (mut left) (ArrayList::new [u64] (malloc-allocator))
+        (mut frame) root (mut pushed) false (mut linked) false]
+    (for [i (range 0 n)]
+      (let [a (states/activation (field (.tier v) states) site i) end (+ (.first a) (.count a)) f (p/cast (ptr Fn) (.function a)) (mut k) 0]
+        (when (or direct (> i 0))
+          (let [func (next-ref! (mut r-at) taken) there (and recorded (if (= i 0) (!= (.frame r) 0) (<= i (.deep r))))]
+            (cond
+              ; The interpreter goes on in it: it is where that has frames.
+              taken
+                (do (set! frame (if there (attach-frame! ts (frame-in r i) frame) (push-frame! ts (object-of func) (.code f) (.info f) frame)))
+                    (set! pushed true)
+                    ; One that was called was counted by its code.
+                    (when (> i 0) (set-half! ts (get at-recursion) (- (half ts (get at-recursion)) (: 1 i32)))))
+              there (set! frame (frame-in r i))
+              :else (do (set! frame (detached-frame! ts (object-of func) (.code f) frame)) (set! linked true)))
+            (when recorded (if (= i 0) (set! (.frame r) frame) (do (set! (index (field r inner) (- i 1)) frame) (set! (.deep r) (max i (.deep r))))))
+            (push! (mut left) func)))
+        (while (< (.kind r-at) end)
+          (let [gone (!= (& (kind-here r-at) GONE) 0) x (next-ref! (mut r-at) taken)]
+            (if gone
+                (push! (mut left) x)
+                (do (store! (slot-of frame k) x)
+                    (set! k (+ k 1))))))
+        (set-word! frame (cast i64 (.frame-stackpointer (layout))) (p/cast u64 (slot-of frame k)))
+        (set-place! frame f (.place a))
+        ; What it called gives back to after the call.
+        (when (< i (- n 1)) (store! (at [u16] frame (get at-return-offset)) (cast u16 (- (after-call (.code f) (.place a)) (.place a)))))))
+    ; Frames that were there may have others above them by now.
+    (when pushed (set-word! ts (get at-current-frame) frame))
+    (when linked (do (link-above! ts root frame)))
+    ; Only now may anything run.
+    (free! (mut boxes))
+    (for [x left] (close-ref x))
+    (free! (mut left))))
+;;; What was called from `below` was called from `frame`.
+(defn link-above! [(ts u64) (below u64) (frame u64)] (-> void)
+  (let [at-previous (cast i64 (.frame-previous (layout))) (mut above) (current-frame ts)]
+    (if (= above below)
+        (set-word! ts (get at-current-frame) frame)
+        (do
+          (while (!= (word above at-previous) below)
+            (set! above (word above at-previous))
+            (when (= above 0) (panic "the frame of compiled code that something reads is not among the thread's")))
+          (set-word! above at-previous frame)))))
+;;; Frames that are not on the thread's data stack, for functions in place of calls that something looks at.
+(def frame-detached (var-static u64 0))
+(def frame-detached-clear (var-static u64 0))
+(def frame-attach (var-static u64 0))
+(defn detached-frame! [(ts u64) (func u64) (code u64) (previous u64)] (-> u64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64] u64) (p/cast (ptr i8) (get frame-detached))) made (go ts func code previous)]
+    (when (= made 0) (panic "there is no memory for the frame of a function that compiled code has in place of a call"))
+    made))
+(defn attach-frame! [(ts u64) (frame u64) (previous u64)] (-> u64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64] u64) (p/cast (ptr i8) (get frame-attach))) made (go ts frame previous)]
+    (when (= made 0) (panic "there is no memory for the frame of a function that compiled code has in place of a call"))
+    made))
+(defn push-frame! [(ts u64) (func u64) (code u64) (info abi/CodeInfo) (previous u64)] (-> u64)
+  (let [push (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64 i32 u64] u64) (p/cast (ptr i8) (.frame-push (host))))
+        push-here (p/cast (fnptr (cc/NativeCc::C) [u64 u64 i32 u64] u64) (p/cast (ptr i8) (.frame-push-unchecked (host))))
+        room (p/cast (fnptr (cc/NativeCc::C) [u64 i32] i32) (p/cast (ptr i8) (.has-stack-space (host))))
+        made (if (and (!= func 0) (!= (room ts (.framesize info)) (: 0 i32))) (push-here ts func (: 0 i32) previous) (push ts func code 0 (: 0 i32) previous))]
+    (when (= made 0) (panic "there is no memory for the frame of a function that compiled code has in place of a call"))
+    made))
+(defn set-place! [(frame u64) (f (ptr Fn)) (pc i64)] (-> void)
+  (set-word! frame (cast i64 (.frame-instr-ptr (layout))) (p/iadd (.code (.info f)) (cast u64 (* 2 pc)))))
+
+;;; Compiled code is left, for a reason of LEFT-*, with what `record` (of the frame of the door it comes
+;;; by) says of where it is. What it gives back is what the host's run gives.
+(const LEFT-WRONG 0)          ; something is not as the code took for granted
+(const LEFT-ASKED 1)          ; it is not compiled, or the host wants something
+(const LEFT-RAISED 2)         ; the instruction raised
+(const LEFT-WRITTEN 3)        ; somebody wrote to the frame's variables
+(const LEFT-USED 4)           ; first code was used enough for better code to go on
+(const KEPT 8)                 ; added to one: the frame's variables count, not what the code has
+(def counting (var-static bool false))
+(def leaving-shown (var-static bool false))
+;;; How often code was left at each instruction because it is not compiled, for STOGIR_PY_STATS.
+(def in-general (var-static (ptr i64) (p/cast (ptr i64) 0))) ; how often better code has a general call for each
+(def asked (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(defn leave :cc (cc/NativeCc::C) [(record u64) (v (ptr Version)) (frame u64) (said i64) (ts u64) (r (ptr Record))] (-> i64)
+  (let [direct (direct? v) how (if (!= (& said KEPT) 0) (leave-written record v frame (& said 7) ts) (leave-with record v frame said ts r))]
+    ; Whoever called it waits for what it gives back.
+    (if direct (gives-back! ts (finish-frames! ts (pending ts) (= how (cast i64 abi/RUN-ERROR)))) how)))
+(defn direct? [(v (ptr Version))] (-> bool) (= (.place v) DIRECT))
+(defn pending [(ts u64)] (-> (ptr Record)) (p/cast (ptr Record) (word ts (get at-pending))))
+;;; `o`, a new reference or 0, is what a function gives back that was called directly.
+(defn gives-back! [(ts u64) (o u64)] (-> i64)
+  (set! (.gave (pending ts)) (if (= o 0) 0 REF))
+  (cast i64 (if (= o 0) o (steal-ref o))))
+(defn leave-with [(record u64) (v (ptr Version)) (frame u64) (why i64) (ts u64) (r (ptr Record))] (-> i64)
+  (let [f (code/caller record) site (code/site-of (field (.tier v) made) f) at (states/activation (field (.tier v) states) site (- (states/depth-of (field (.tier v) states) site) 1)) pc (.place at) fun (p/cast (ptr Fn) (.function at))]
+    (write-frames! v (.base f) site frame ts true r)
+    (when (get leaving-shown) (eprintln "left {} at {}: {}" (.name fun) pc why))
+    (when (= why LEFT-ASKED)
+      (let [o (cast i64 (.opcode (decode (.code fun) pc)))] (when (get counting) (set! (index (get asked) o) (+ (load (index (get asked) o)) 1)))))
+    (when (= why LEFT-WRONG)
+      (set! (index (.stops fun) pc) (+ (load (index (.stops fun) pc)) (: 1 i32)))
+      (set! (.left v) (+ (.left v) 1))
+      (when (not (.first v)) (tier/left! (get the-tiers) (.tier v))))
+    (cond (= why LEFT-RAISED) (cast i64 abi/RUN-ERROR)
+          (= why LEFT-USED) (better! v frame (if (and (= pc (.begin fun)) (= (.place v) tier/START)) tier/START pc))
+          :else (cast i64 abi/RUN-RESUME))))
+;;; While the tiers work the host may let go of code, whatever is asked of it: what is taken back then
+;;; (`taken-back!`) is seen to when they are done.
+(def tiers-busy (var-static i64 0))
+(def back-later (var-static (ptr (ArrayList u64)) (p/cast (ptr (ArrayList u64)) 0)))
+(defn begin-tiers! [] (-> void) (set tiers-busy (+ (get tiers-busy) 1)))
+(defn end-tiers! [] (-> void)
+  (set tiers-busy (- (get tiers-busy) 1))
+  (when (= (get tiers-busy) 0)
+    (while (> (len (load (get back-later))) 0)
+      (let [all (get back-later) f (get (load all) (- (len (load all)) 1))]
+        (pop! all)
+        (taken-back! (p/cast (ptr Fn) f))))))
+;;; Better code of `f` does not hold: what it is made of was changed. First code holds whatever comes.
+(defn taken-back! [(f (ptr Fn))] (-> void)
+  (if (> (get tiers-busy) 0)
+      (push! (get back-later) (p/cast u64 f))
+      (tier/broken! (get the-tiers) (p/cast u64 f))))
+;;; First code `v` was used enough. What there is in the frame's variables now is what better code is made for.
+(const RUN-ON 9)              ; `next-run` goes on with the frame
+(def next-run (var-static (ptr Version) (p/cast (ptr Version) 0)))
+(def looked-at (var-static u64 0))
+(defn better! [(v (ptr Version)) (frame u64) (place i64)] (-> i64)
+  (let [t (get the-tiers) f (.fn v)]
+    (set looked-at frame)
+    (begin-tiers!)
+    (let [at (tier/used! t (.tier f) place)]
+      (end-tiers!)
+      (let-go!)
+      (set looked-at 0)
+      (let [now (tier/at-place (.better (.tier f)) place)]
+        (if (or (= at 0) (tier/none? now))
+            (cast i64 abi/RUN-RESUME)
+            (do (set next-run (version-in now)) RUN-ON))))))
+
+;;; The host asks for the frame of the code that linked `r`.
+(defn materialize :cc (cc/NativeCc::C) [(r (ptr Record))] (-> void)
+  (let [v (.version r) k (cast i64 (load (index (.by-number v) (.site r))))]
+    (when (< k 0) (panic "the host reads a frame in a call that has no map"))
+    (write-frames! v (.base r) (get (.sites (.table (.made (.tier v)))) k) (.frame r) (.thread r) false r)))
+
+;;; The call is over for which the frames were written: the code has its values where they were, and the
+;;; frames' own references go, and the frames that were made for it. If somebody wrote to variables
+;;; meanwhile, or has one of the frames made, the frames keep their variables, and 1 is given back: those are
+;;; the ones that count, and the code is to be left.
+(def kept-record (var-static (ptr Record) (p/cast (ptr Record) 0)))
+(defn frame-in [(r (ptr Record)) (i i64)] (-> u64) (if (= i 0) (.frame r) (load (index (field r inner) (- i 1)))))
+(defn locals-in [(r (ptr Record)) (i i64)] (-> i64)
+  (if (= i 0)
+      (cast i64 (.nlocalsplus (.info (.fn (.version r)))))
+      (let [f (word (frame-in r i) (cast i64 (.frame-f-executable (layout))))] (cast i64 (.nlocalsplus (.info (function-of (object-of f))))))))
+(defn unshow :cc (cc/NativeCc::C) [(r (ptr Record))] (-> i64)
+  (let [ts (.thread r) at-sp (cast i64 (.frame-stackpointer (layout))) direct (direct? (.version r)) (mut taken) (ArrayList::new [u64] (malloc-allocator)) (mut keeps) false]
+    ; What goes may have the frames read, so written, again.
+    (while (= (.made r) (cast i32 WRITTEN))
+      (set! keeps false)
+      (for [i (range 0 (+ (.deep r) 1))]
+        (let [held (word (frame-in r i) (cast i64 (.frame-frame-obj (layout))))]
+          (when (and (!= held 0) (or direct (or (> i 0) (!= (load (at [u8] held (get at-written))) (: 0 u8))))) (set! keeps true))))
+      (for [i (range 0 (+ (.deep r) 1))]
+        (let [frame (frame-in r i) n (locals-in r i) end (word frame at-sp) (mut k) (if keeps n 0)]
+          (while (< (p/cast u64 (slot-of frame k)) end)
+            (push! (mut taken) (load (slot-of frame k)))
+            (store! (slot-of frame k) NO-VALUE)
+            (set! k (+ k 1)))
+          (set-word! frame at-sp (p/cast u64 (slot-of frame n)))))
+      (when (not keeps)
+        (while (> (.deep r) 0) (drop-frame! r))
+        (when direct (drop-frame! r)))
+      (set! (.made r) (cast i32 (if (and (not keeps) (or direct (> (depth-in r) 1))) UNLINKED STALE)))
+      (while (> (len taken) 0)
+        (let [x (get taken (- (len taken) 1))] (pop! (mut taken)) (close-ref x))))
+    (free! (mut taken))
+    (set kept-record r)
+    (if keeps 1 0)))
+(defn depth-in [(r (ptr Record))] (-> i64)
+  (let [v (.version r) k (cast i64 (load (index (.by-number v) (.site r))))] (states/depth-of (field (.tier v) states) (get (.sites (.table (.made (.tier v)))) k))))
+;;; Out of the code at a call after which the frames' variables are what somebody wrote, not what the
+;;; code has: those go.
+(defn leave-written [(record u64) (v (ptr Version)) (frame u64) (why i64) (ts u64)] (-> i64)
+  (let [r (get kept-record) deep (.deep r) (mut written) (ArrayList::new [u64] (malloc-allocator))]
+    (for [i (range 0 (+ deep 1))] (for [k (range 0 (locals-in r i))] (push! (mut written) (load (slot-of (frame-in r i) k)))))
+    (let [how (leave-with record v frame why ts r) (mut nth) 0]
+      (for [i (range 0 (+ deep 1))]
+        (for [k (range 0 (locals-in r i))]
+          (let [old (load (slot-of (frame-in r i) k))]
+            (store! (slot-of (frame-in r i) k) (get written nth))
+            (set! nth (+ nth 1))
+            (close-ref old))))
+      (for [i (range 0 (+ deep 1))]
+        (let [held (word (frame-in r i) (cast i64 (.frame-frame-obj (layout))))]
+          (when (!= held 0) (store! (at [u8] held (get at-written)) (: 0 u8)))))
+      (free! (mut written))
+      how)))
+
+;;; The function returns `ref`, with its variables in its frame and nothing on its stack: what the
+;;; interpreter's RETURN_VALUE, which is instruction `pc`, does. If something has the frame, it does it.
+(defn return-value :cc (cc/NativeCc::C) [(ts u64) (frame u64) (ref u64) (pc u64)] (-> i64)
+  (let [l (layout) at-sp (cast i64 (.frame-stackpointer l)) at-pc (cast i64 (.frame-instr-ptr l))
+        held (word frame (cast i64 (.frame-frame-obj l)))]
+    (if (and (!= held 0) (> (half held (cast i64 (.ob-refcnt l))) (: 1 i32)))
+        (let [sp (word frame at-sp)]
+          (store! (at [u64] sp 0) ref)
+          (set-word! frame at-sp (p/iadd sp 8))
+          (set-word! frame at-pc pc))
+        (let [caller (word frame (cast i64 (.frame-previous l)))
+              clear (p/cast (fnptr (cc/NativeCc::C) [u64 u64] void) (p/cast (ptr i8) (.frame-clear-and-pop (host))))]
+          (set-half! ts (get at-recursion) (+ (half ts (get at-recursion)) (: 1 i32)))
+          (set-word! ts (get at-current-frame) caller)
+          (clear ts frame)
+          (let [sp (word caller at-sp)]
+            (store! (at [u64] sp 0) ref)
+            (set-word! caller at-sp (p/iadd sp 8))
+            (set-word! caller at-pc (p/iadd (word caller at-pc) (cast u64 (* 2 (cast i64 (load (at [u16] caller (get at-return-offset)))))))))))
+    (cast i64 abi/RUN-RESUME)))
+
+;;; Functions whose frames are in an object of their own, which stay while others run.
+(const SUSPENDS (| 32 128 256 512))
+(defn suspends? [(f (ptr Fn))] (-> bool) (!= (& (cast i64 (.flags (.info f))) SUSPENDS) 0))
+(def at-gen-frame (var-static i64 0))
+(def at-gen-previous (var-static i64 0))
+(def at-gen-state (var-static i64 0))
+(def at-exc-info (var-static i64 0))
+(def at-profiled (var-static i64 0))
+(def at-gen-kind (var-static i64 0))
+(const SUSPENDED 1)            ; FRAME_SUSPENDED; one more in a `yield from`
+(const GENERATOR-YIELD 1)
+;;; The function yields `ref`, with everything in its frame, as the interpreter's YIELD_VALUE does.
+(defn yield-value :cc (cc/NativeCc::C) [(ts u64) (frame u64) (ref u64) (arg i64)] (-> i64)
+  (let [l (layout) at-sp (cast i64 (.frame-stackpointer l)) at-pc (cast i64 (.frame-instr-ptr l)) at-previous (cast i64 (.frame-previous l))
+        gen (p/isub frame (cast u64 (get at-gen-frame))) caller (word frame at-previous) sp (word caller at-sp)]
+    (set-word! ts (get at-exc-info) (word gen (get at-gen-previous)))
+    (set-word! gen (get at-gen-previous) 0)
+    (set-half! ts (get at-recursion) (+ (half ts (get at-recursion)) (: 1 i32)))
+    (when (= (word ts (get at-profiled)) frame) (set-word! ts (get at-profiled) caller))
+    (set-word! ts (get at-current-frame) caller)
+    (set-word! frame at-previous 0)
+    (set-half! ts (get at-gen-kind) (cast i32 GENERATOR-YIELD))
+    (store! (at [i8] gen (get at-gen-state)) (cast i8 (+ SUSPENDED arg)))
+    (store! (at [u64] sp 0) ref)
+    (set-word! caller at-sp (p/iadd sp 8))
+    ; Past the FOR_ITER or SEND there.
+    (set-word! caller at-pc (p/iadd (word caller at-pc) 4))
+    (cast i64 abi/RUN-RESUME)))
+
+;;; ---- values made objects ----------------------------------------------------------------------------------
+(defn int-ref :cc (cc/NativeCc::C) [(n i64)] (-> u64) (of-int n))
+(defn float-ref :cc (cc/NativeCc::C) [(bits u64)] (-> u64) (of-float (float-from bits)))
+;;; A MIXED value that is not borrowed is given up; one that is lent (2) needs no count of its own.
+(defn mixed-ref :cc (cc/NativeCc::C) [(w u64) (kind i64) (borrowed i64)] (-> u64)
+  (cond (= kind INT) (of-int (cast i64 w))
+        (= kind FLOAT) (of-float (float-from w))
+        (= kind TRUTH) (of-truth w)
+        (= kind ABSENT) NO-VALUE
+        (= kind REF) (cond (= borrowed 2) (p/ior w 1) (and (= borrowed 0) (counted? w)) w :else (again w))
+        :else (panic "a function gives back a value of no kind: {}" kind)))
+(defn close-one :cc (cc/NativeCc::C) [(ref u64)] (-> void) (close-ref ref))
+
+;;; ---- calls of functions in Python --------------------------------------------------------------------------
+;;; Runs code of the function whose frame that is, and what it goes on in.
+(defn run-version! [(first (ptr Version)) (frame u64) (ts u64)] (-> i64)
+  (let [(mut v) first (mut how) RUN-ON]
+    (while (= how RUN-ON)
+      (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 u64] i64) (p/cast (ptr i8) (.at (.made (.tier v)))))]
+        (set! (.running v) (+ (.running v) 1))
+        (set! (.runs v) (+ (.runs v) 1))
+        (set! how (go frame ts))
+        (set! (.running v) (- (.running v) 1))
+        (when (= how RUN-ON) (set! v (get next-run)))))
+    how))
+;;; The best code of `f` for its calls, or none.
+(defn best-of [(f (ptr Fn)) (place i64)] (-> (ptr Version))
+  (let [v (tier/best (.tier f) place)] (if (tier/none? v) (p/cast (ptr Version) 0) (version-in v))))
+
+;;; The frame that what general.coil calls has below it: `where` is the frame of the function that calls it
+;;; or, in place of a call, the function itself and 1. Then it is the thread's current one: the function's
+;;; own is only made, and linked between, if somebody looks.
+(defn frame-for [(ts u64) (where u64)] (-> u64) (if (= (p/iand where (: 1 u64)) 0) where (current-frame ts)))
+;;; The innermost frame there is now of the code that linked `r`.
+(defn bottom-of [(r (ptr Record))] (-> u64)
+  (let [(mut at) r]
+    (while (= (.frame at) 0)
+      (set! at (p/cast (ptr Record) (.prev at)))
+      (when (= (p/cast i64 at) 0) (panic "code without a frame was called by nothing compiled")))
+    (frame-in at (.deep at))))
+(defn drop-frame! [(r (ptr Record))] (-> void)
+  (let [ts (.thread r) frame (frame-in r (.deep r)) clear (p/cast (fnptr (cc/NativeCc::C) [u64 u64] void) (p/cast (ptr i8) (get frame-detached-clear)))]
+    (if (= (.deep r) 0) (set! (.frame r) 0) (set! (.deep r) (- (.deep r) 1)))
+    (set-word! ts (get at-current-frame) (bottom-of r))
+    (clear ts frame)))
+(defn current-frame [(ts u64)] (-> u64) (word ts (get at-current-frame)))
+;;; The frames above those of `r-of` that compiled code left are run to their ends by the interpreter: the
+;;; innermost goes on where it is, or, if `raised`, raises there. What the outermost returns, or 0.
+(defn finish-frames! [(ts u64) (r-of (ptr Record)) (raises bool)] (-> u64)
+  (let [l (layout) at-pc (cast i64 (.frame-instr-ptr l)) at-sp (cast i64 (.frame-stackpointer l))
+        go (p/cast (fnptr (cc/NativeCc::C) [u64 u64 i32] u64) (p/cast (ptr i8) (.eval-frame (host))))
+        (mut raised) raises (mut out) (: 0 u64) (mut on) true]
+    (while on
+      (let [frame (current-frame ts) below (word frame (cast i64 (.frame-previous l))) last (= below (bottom-of r-of))]
+        (set-word! ts (get at-current-frame) below)
+        ; The interpreter counts the frame again.
+        (set-half! ts (get at-recursion) (+ (half ts (get at-recursion)) (: 1 i32)))
+        (let [r (go ts frame (if raised (: 2 i32) (: 0 i32)))]
+          (if last
+              (do (set! out r) (set! on false))
+              (do
+                (set! raised (= r 0))
+                (when (not raised)
+                  (let [sp (word below at-sp)]
+                    (store! (at [u64] sp 0) (steal-ref r))
+                    (set-word! below at-sp (p/iadd sp 8))
+                    (set-word! below at-pc (p/iadd (word below at-pc) (cast u64 (* 2 (cast i64 (load (at [u16] below (get at-return-offset))))))))))))))) 
+    out))
+;;; Runs `callee`, the frame of a call that function `frame` makes; the result is a new reference, or 0.
+(defn run-frame! [(ts u64) (frame u64) (callee u64) (v (ptr Version))] (-> u64)
+  (let [l (layout) at-sp (cast i64 (.frame-stackpointer l)) caller (pending ts)]
+    (store! (at [u16] frame (get at-return-offset)) (: 0 u16))
+    (if (= (p/cast i64 v) 0)
+        (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 u64 i32] u64) (p/cast (ptr i8) (.eval-frame (host)))) o (go ts callee (: 0 i32))]
+          (if (= o 0) 0 (steal-ref o)))
+        (do
+          (set-word! ts (get at-current-frame) callee)
+          (set-half! ts (get at-recursion) (- (half ts (get at-recursion)) (: 1 i32)))
+          (let [how (run-version! v callee ts)]
+            ; The caller's own frames may have been made meanwhile: then the result is in the innermost.
+            (if (= (current-frame ts) (bottom-of caller))
+                (let [below (bottom-of caller) sp (p/isub (word below at-sp) 8) r (load (at [u64] sp 0))]
+                  (set-word! below at-sp sp)
+                  r)
+                (let [o (finish-frames! ts caller (= how (cast i64 abi/RUN-ERROR)))] (if (= o 0) 0 (steal-ref o)))))))))

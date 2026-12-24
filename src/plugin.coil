@@ -1,0 +1,173 @@
+;;; Stogir as CPython's JIT: the plugin that PYTHON_JIT_PLUGIN names (the host's
+;;; Include/pyjitplugin.h). The interpreter counts, and tells of what is hot; a function is compiled
+;;; from there, and goes back to the interpreter wherever it cannot go on.
+;;;
+;;; To look into it: STOGIR_PY_SHOW=NAME writes the CIR of functions of that name, STOGIR_PY_LEFT each
+;;; time code is left, and STOGIR_PY_STATS at the end what was compiled, run and left.
+(module py.plugin)
+(import "coil.alloc" :use [malloc-allocator box! destroy])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.string" :as str)
+(import "coil.var" :use [var-static])
+(import "native.cir" :as cir)
+(import "native-backend.dump" :as dump)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.jit.states" :as states)
+(import "native-backend.jit.tier" :as tier)
+(import "py.abi" :as abi)
+(import "py.host" :use *)
+(import "py.runtime" :use *)
+(import "py.build" :use *)
+(import "py.compile" :as compile)
+(import "py.general" :as general)
+(import "py.sites" :as sites)
+(import "py.opcodes" :as op)
+
+(defstruct Jit
+  [(symbols Symbols)
+   (shown (ptr i8)) (stats bool)
+   (compiled (array i64 2)) (refused i64) (bytes i64)])
+(const WARM 100)              ; how often the interpreter runs something before there is first code of it,
+(const THRESHOLD 1000)        ; and that before there is better
+(def jit (var-static (ptr Jit) (p/cast (ptr Jit) 0)))
+
+(defn address-in [(f (ptr i8))] (-> u64) (p/cast u64 f))
+;;; ---- what the host calls ------------------------------------------------------------------------------
+(defn enter :cc (cc/NativeCc::C) [(d (ptr Door)) (executor u64) (frame u64) (ts u64) (depth u32)] (-> i32)
+  (let [v (best-of (.fn d) (.place d))]
+    (if (or (not (.valid d)) (or (!= (cast i64 depth) (.depth d)) (= (p/cast i64 v) 0)))
+        (cast i32 abi/RUN-DECLINE)
+        (cast i32 (run-version! v frame ts)))))
+(defn run :cc (cc/NativeCc::C) [(a (ptr abi/RunArgs))] (-> i32)
+  (enter (p/cast (ptr Door) (.data a)) (.executor a) (.frame a) (.tstate a) (.stack-depth a)))
+;;; Whatever the host takes back it does because the function's code, or a frame's variables, are changed.
+(defn invalidated :cc (cc/NativeCc::C) [(d (ptr Door))] (-> void)
+  (set! (.valid d) false)
+  (taken-back! (.fn d)))
+(defn dropped :cc (cc/NativeCc::C) [(d (ptr Door))] (-> void) (destroy [Door] (malloc-allocator) d))
+(defn installed :cc (cc/NativeCc::C) [(d (ptr Door)) (executor u64)] (-> void) (set! (.executor d) executor))
+
+;;; Makes code of a function, for the tiers.
+(defn compile! :cc (cc/NativeCc::C) [(client u64) (t (ptr tier/Function)) (place i64) (level i64) (maker (ptr code/Maker)) (tv (ptr tier/Version))] (-> bool)
+  (let [j (p/cast (ptr Jit) client) f (p/cast (ptr Fn) (.data t)) first (= level tier/FIRST) direct (= place DIRECT) loop (not (or direct (= place tier/START))) start (cond loop place direct 0 :else (.begin f))
+        v (box! (malloc-allocator) Version (zeroed Version))
+        (mut func) (cir/Func::new)
+        (mut build) (zeroed Build) b (p/cast (ptr Build) (mut build))]
+    (set! (.data tv) (p/cast u64 v))
+    (set! (.tier v) tv)
+    (set! (.kept v) (ArrayList::new [u64] (malloc-allocator)))
+    (set! (.fn v) f)
+    (set! (.place v) place)
+    (set! (.first v) first)
+    ; First code holds whatever comes (`invalidated`).
+    (when (not first) (tier/assume! tv (p/cast u64 f)))
+    (set! (.f b) (p/cast (ptr cir/Func) (mut func)))
+    (set! (.maker b) maker)
+    (set! (.symbols b) (.symbols j))
+    (set! (.version b) v)
+    (set! (.fn b) f)
+    (set! (.first b) first)
+    (set! (.direct b) direct)
+    (when direct (do (set! (.cell tv) (field f direct)) (set! (.without tv) (p/cast i64 (get cold-call)))))
+    (compile/look! b (if first 0 (get looked-at)) (cast i64 (.nlocalsplus (.info f))))
+    (let [made (compile/build! b start (if loop (cast i64 (load (index (.depths f) start))) 0) loop)]
+      (if made
+        (do
+          (cir/finish! (.f b))
+          (when (and (!= (p/cast i64 (.shown j)) 0) (= (str/from-cstr (.shown j)) (.name f)))
+            (do (eprintln "---- {} from {}, {} code" (.name f) start (if first "first" "better")) (dump/cir (.f b))))
+          (set! (.made tv) (code/make! maker (.f b) 2))
+          (number-calls! v)
+          (set! (index (field j compiled) (if first 0 1)) (+ (load (index (field j compiled) (if first 0 1))) 1))
+          (set! (.bytes j) (+ (.bytes j) (.size (.made tv)))))
+        (set! (.refused j) (+ (.refused j) 1)))
+      (cir/func-free! (.f b))
+      (free-zeros! (.seen b))
+      made)))
+
+(const RESUME-SITES 4)         ; a flag of the plugin's: it is told of where generators go on
+(defn on-hot :cc (cc/NativeCc::C) [(j (ptr Jit)) (e (ptr abi/HotEvent))] (-> i32)
+  (let [f (function-of (.code e)) loop (or (= (.kind e) (cast i32 abi/HOT-LOOP)) (suspends? f)) start (cast i64 (.start e)) place (if loop start tier/START) t (get the-tiers) frame (.frame e)]
+        (do
+          (if loop (store! (index (.depths f) start) (cast i32 (.stack-depth e))) (do (set! (.begin f) start) (general/look-before! f)))
+          (set! (.globals f) (word frame (cast i64 (.frame-f-globals (layout)))))
+          (set! (.builtins f) (word frame (cast i64 (.frame-f-builtins (layout)))))
+          (begin-tiers!)
+          ; From now on C code may call it without a frame.
+          (when (and (not loop) (compile/for-direct? f)) (set-word! (.code e) (get at-jit-call) (address-in (p/cast (ptr i8) (fnptr-of general/call-from-c)))))
+          (tier/lock! t)
+          (let [v (tier/try-first! t (.tier f) place)]
+            (tier/unlock! t)
+            (end-tiers!)
+            (if (tier/none? v)
+              (cast i32 abi/HOT-NEVER)
+              (let [d (box! (malloc-allocator) Door (Door :fn f :place place :depth (cast i64 (.stack-depth e)) :executor 0 :valid true))
+                    (mut spec) (zeroed abi/ExecutorSpec) (mut out) (: 0 u64)
+                    install (p/cast (fnptr (cc/NativeCc::C) [u64 u32 (ptr abi/ExecutorSpec) (ptr u64)] i32) (p/cast (ptr i8) (.install (host))))]
+                (set! (.size spec) (cast u32 (sizeof abi/ExecutorSpec)))
+                (set! (.run spec) (address-in (p/cast (ptr i8) (fnptr-of run))))
+                (set! (.enter spec) (address-in (p/cast (ptr i8) (fnptr-of enter))))
+                (set! (.data spec) (p/cast u64 d))
+                (set! (.invalidated spec) (address-in (p/cast (ptr i8) (fnptr-of invalidated))))
+                (set! (.free spec) (address-in (p/cast (ptr i8) (fnptr-of dropped))))
+                (set! (.installed spec) (address-in (p/cast (ptr i8) (fnptr-of installed))))
+                (let [did (install (.code e) (.site e) (mut spec) (mut out))]
+                  (cond (= did (: 1 i32)) (cast i32 abi/HOT-INSTALLED)
+                        (= did (: 0 i32)) (cast i32 abi/HOT-NEVER)
+                        ; There is no memory for it; there may be later.
+                        :else (do (general/PyErr_Clear) (cast i32 abi/HOT-BACKOFF))))))))))
+
+(defn on-finalize :cc (cc/NativeCc::C) [(j (ptr Jit))] (-> void)
+  (when (.stats j)
+    (for [x op/ALL]
+      (let [n (load (index (get asked) (.number x)))] (when (> n 0) (eprintln "left for {}: {}" (str/from-cstr (.name x)) n)))
+      (let [n (load (index (get in-general) (.number x)))] (when (> n 0) (eprintln "in general {}: {}" (str/from-cstr (.name x)) n))))
+    (eprintln "compiled {} first and {} better ({} bytes), refused {}; {} exits, {} given up" (load (index (field j compiled) 0)) (load (index (field j compiled) 1)) (.bytes j) (.refused j)
+      (.exits (get the-tiers)) (.abandoned (get the-tiers)))
+    (for [c (.all (.codes (get the-tiers)))]
+      (let [v (version-in (p/cast (ptr tier/Version) c))]
+        (eprintln "{} from {}, {}: {} runs, wrong {}" (.name (.fn v)) (.place v) (if (.first v) "first" "better") (.runs v) (.left v))))))
+
+(defn init :cc (cc/NativeCc::C) [(h u64) (plugin (ptr abi/Plugin)) (error (ptr u8)) (room u64)] (-> i32)
+  (set the-host h)
+  (if (not (known-host?))
+      (let [why c"stogir-python was made for another version of the host: run tools/abi.py and tools/opcodes.py, and build it again" (mut i) 0]
+        (while (and (< i (- (cast i64 room) 1)) (!= (load (index why i)) (: 0 i8)))
+          (store! (index error i) (cast u8 (load (index why i))))
+          (set! i (+ i 1)))
+        (store! (index error i) (: 0 u8))
+        (: -1 i32))
+      (let [heap (malloc-allocator) j (box! heap Jit (zeroed Jit)) t (tier/tiers (p/cast u64 j) (fnptr-of compile!) THRESHOLD false)]
+        (set the-tiers t)
+        (set! (.forget t) (fnptr-of forget-version))
+        (set cold-call (address-in (p/cast (ptr i8) (fnptr-of general/call-cold))))
+        (begin!)
+        (general/begin-general!)
+        (sites/begin-sites!)
+        (compile/begin-compile!)
+        (set jit j)
+        (set! (.shown j) (getenv c"STOGIR_PY_SHOW"))
+        (set! (.stats j) (set? c"STOGIR_PY_STATS"))
+        (set counting (.stats j))
+        (set leaving-shown (set? c"STOGIR_PY_LEFT"))
+        (set! (.symbols j)
+              (Symbols :general (box! heap (HashMap u64 u32) (HashMap::new [u64 u32] heap)) :leave (tier/door! t "leave" (address-in (p/cast (ptr i8) (fnptr-of leave))) 5)
+                       :unshow (tier/name! t "unshow" (address-in (p/cast (ptr i8) (fnptr-of unshow))))
+                       :return-value (tier/name! t "return-value" (address-in (p/cast (ptr i8) (fnptr-of return-value))))
+                       :close (tier/name! t "close" (address-in (p/cast (ptr i8) (fnptr-of close-one))))
+                       :from-int (tier/name! t "int-ref" (address-in (p/cast (ptr i8) (fnptr-of int-ref))))
+                       :from-float (tier/name! t "float-ref" (address-in (p/cast (ptr i8) (fnptr-of float-ref))))
+                       :note (tier/name! t "note" (address-in (p/cast (ptr i8) (fnptr-of general/note))))
+                       :from-mixed (tier/name! t "mixed-ref" (address-in (p/cast (ptr i8) (fnptr-of mixed-ref))))))
+        (set! (.name plugin) (p/cast u64 c"stogir"))
+        (set! (.self plugin) (p/cast u64 j))
+        (set! (.on-hot plugin) (address-in (p/cast (ptr i8) (fnptr-of on-hot))))
+        (set! (.on-finalize plugin) (address-in (p/cast (ptr i8) (fnptr-of on-finalize))))
+        (set! (.flags plugin) (cast u32 (| abi/PLUGIN-SOLE RESUME-SITES)))
+        (set! (.call-warmup plugin) (cast u16 WARM))
+        (set! (.loop-warmup plugin) (cast u16 WARM))
+        (: 0 i32))))
+(export-c [init :as "pyjit_plugin_init"])

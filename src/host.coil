@@ -1,0 +1,88 @@
+;;; CPython as the running host tells of it (abi.coil): where things are, what a code object
+;;; holds, and the functions there are. Nothing about it is known otherwise.
+(module py.host)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.string" :as str)
+(import "coil.os" :as os)
+(import "coil.var" :use [var-static])
+(import "py.abi" :as abi)
+(import "py.opcodes" :as op)
+
+(extern dlsym :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+
+(def the-host (var-static u64 0))
+(defn host [] (-> (ptr abi/Host)) (p/cast (ptr abi/Host) (get the-host)))
+(defn layout [] (-> (ptr abi/Layout)) (p/cast (ptr abi/Layout) (.layout (host))))
+(defn objects [] (-> (ptr abi/Objects)) (p/cast (ptr abi/Objects) (.objects (host))))
+
+;;; ---- memory -----------------------------------------------------------------------------------
+(defn at [T] [(base u64) (offset i64)] (-> (ptr T)) (p/cast (ptr T) (p/iadd base (p/cast u64 offset))))
+(defn word [(base u64) (offset i64)] (-> u64) (load (at [u64] base offset)))
+(defn set-word! [(base u64) (offset i64) (v u64)] (-> void) (store! (at [u64] base offset) v))
+(defn half [(base u64) (offset i64)] (-> i32) (load (at [i32] base offset)))
+(defn set-half! [(base u64) (offset i64) (v i32)] (-> void) (store! (at [i32] base offset) v))
+
+;;; ---- names --------------------------------------------------------------------------------------
+;;; A function that the host's program has, whatever part of it that is in. RTLD_DEFAULT is -2 on
+;;; Darwin and 0 elsewhere.
+(defn c-function [(name (ptr i8))] (-> u64)
+  (let [found (p/cast u64 (dlsym (p/cast (ptr i8) (os-default)) name))]
+    (when (= found 0) (panic "the host has no function {}" (str/from-cstr name)))
+    found))
+(defn os-default [] (-> i64) (os/os-pick 0 -2 0))
+(defn offset [(name (ptr i8))] (-> i64)
+  (let [(mut out) (: 0 i32) go (p/cast (fnptr (cc/NativeCc::C) [(ptr i8) (ptr i32)] i32) (p/cast (ptr i8) (.named-offset (host))))]
+    (when (!= (go name (mut out)) (: 0 i32)) (panic "the host does not say where {} is" (str/from-cstr name)))
+    (cast i64 out)))
+(defn set? [(name (ptr i8))] (-> bool) (!= (p/cast i64 (getenv name)) 0))
+
+;;; ---- code objects ---------------------------------------------------------------------------------
+(defn code-info [(code u64)] (-> abi/CodeInfo)
+  (let [(mut out) (zeroed abi/CodeInfo) go (p/cast (fnptr (cc/NativeCc::C) [u64 (ptr abi/CodeInfo)] i32) (p/cast (ptr i8) (.code-info (host))))]
+    (when (!= (go code (mut out)) (: 0 i32)) (panic "the host says that a hot code object is none"))
+    out))
+;;; The instruction at `index`, with the EXTENDED_ARGs before it as part of it.
+(defn decode [(code u64) (index i64)] (-> abi/Instr)
+  (let [(mut out) (zeroed abi/Instr) go (p/cast (fnptr (cc/NativeCc::C) [u64 u32 (ptr abi/Instr)] i32) (p/cast (ptr i8) (.decode (host))))]
+    (when (!= (go code (cast u32 index) (mut out)) (: 0 i32)) (panic "the host finds no instruction at {}" index))
+    out))
+(defn jump-target [(code u64) (index i64)] (-> i64)
+  (let [(mut out) (: 0 u32) go (p/cast (fnptr (cc/NativeCc::C) [u64 u32 (ptr u32)] i32) (p/cast (ptr i8) (.jump-target (host))))]
+    (when (!= (go code (cast u32 index) (mut out)) (: 0 i32)) (panic "the instruction at {} does not jump" index))
+    (cast i64 out)))
+(defn tuple-item [(tuple u64) (i i64)] (-> u64) (word tuple (+ (cast i64 (.tuple-ob-item (layout))) (* 8 i))))
+(defn type-of [(o u64)] (-> u64) (word o (cast i64 (.ob-type (layout)))))
+(defn immortal? [(o u64)] (-> bool) (< (half o (cast i64 (.ob-refcnt (layout)))) (: 0 i32)))
+(defn text [(o u64)] (-> String)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64] (ptr i8)) (p/cast (ptr i8) (c-function c"PyUnicode_AsUTF8")))] (str/from-cstr (go o))))
+
+;;; ---- references -------------------------------------------------------------------------------------
+;;; A stack reference is the object's address, with 1 added where whoever has it does not count it;
+;;; one to an immortal object always has that. That 1 alone is no value.
+(const NO-VALUE 1)
+(const UNCOUNTED 1)
+(defn object-of [(ref u64)] (-> u64) (p/iand ref (: -2 u64)))
+(defn counted? [(ref u64)] (-> bool) (= (p/iand ref (: 1 u64)) 0))
+(defn new-ref [(o u64)] (-> u64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64] u64) (p/cast (ptr i8) (.ref-new (host))))] (go o)))
+(defn steal-ref [(o u64)] (-> u64)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64] u64) (p/cast (ptr i8) (.ref-steal (host))))] (go o)))
+(defn close-ref [(ref u64)] (-> void)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64] void) (p/cast (ptr i8) (.ref-close (host))))] (go ref)))
+
+;;; Whether this is the host that this was made for: its structures and instructions are those the
+;;; compiler goes by.
+(defn known-host? [] (-> bool)
+  (let [h (host) l (layout)
+        by-name (p/cast (fnptr (cc/NativeCc::C) [(ptr i8)] i32) (p/cast (ptr i8) (.opcode-by-name h)))
+        (mut good) (and (and (= (.abi-version h) (cast u32 abi/ABI-VERSION)) (= (cast i64 (.size h)) (sizeof abi/Host)))
+                        (and (= (cast i64 (.size l)) (sizeof abi/Layout)) (= (cast i64 (.size (objects))) (sizeof abi/Objects))))]
+    (when good
+      (for [x op/ALL] (when (!= (cast i64 (by-name (.name x))) (.number x)) (set! good false)))
+      ; What host.coil and build.coil take for granted of references and whole numbers.
+      (when (not (and (and (= (.ref-null l) 1) (= (.ref-tag-borrowed l) 1))
+                      (and (= (.long-shift l) (: 30 u32)) (and (= (.long-digit-size l) (: 4 u32)) (= (.long-non-size-bits l) (: 3 u32))))))
+        (set! good false)))
+    good))

@@ -1,0 +1,7 @@
+[package]
+name = "stogir-python"
+entry = "src/plugin.coil"
+source-roots = ["src"]
+
+[dependencies]
+native-backend = { path = "../coil-stogir-declarative/.worktrees/stogir-python" }
